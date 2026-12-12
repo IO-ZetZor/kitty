@@ -5,16 +5,23 @@ import (
 	"slices"
 )
 
-// Placements of images, deleting them, scrolling them and handling commands. Matches the sections Displaying images,
-// Image lifetime/scrolling and the code of grman_handle_command() of graphics.c. Placements made with Unicode
-// placeholders and the smooth scroll regions are not ported yet. The layers used for drawing are in graphics_layers.go.
+// Image placements, deletion, scrolling and command handling. Matches
+// Displaying images, Image lifetime/scrolling and grman_handle_command() in
+// graphics.c. Drawing layers are in graphics_layers.go. Smooth scroll regions
+// are not ported yet.
 
 // The size of a cell in pixels, matches CellPixelSize
 type cell_pixel_size struct{ width, height uint32 }
 
+type graphics_view struct {
+	cell           cell_pixel_size
+	columns, lines uint
+	virtual_origin func(*image_ref) (column, row int64, found bool)
+}
+
 // The scrolling of the screen the images have to follow, matches ScrollData
 type scroll_data struct {
-	amt, limit                int32
+	amt                       int32
 	has_margins               bool
 	margin_top, margin_bottom uint
 	// The history scrolls with the screen: lines move into it (amt < 0) or are popped back from it (amt > 0)
@@ -26,8 +33,8 @@ func (ref *image_ref) update_src_rect(img *graphics_image) {
 	// The src rect in texture co-ords [0, 1] with origin at top-left corner of image
 	ref.src_rect.left = ref.src_x / float32(img.width)
 	ref.src_rect.right = (ref.src_x + ref.src_width) / float32(img.width)
-	ref.src_rect.top = ref.src_y / float32(img.height)
-	ref.src_rect.bottom = (ref.src_y + ref.src_height) / float32(img.height)
+	ref.src_rect.top = (ref.src_y + ref.src_height*float32(ref.retained_top)) / float32(img.height)
+	ref.src_rect.bottom = (ref.src_y + ref.src_height*float32(ref.retained_bottom)) / float32(img.height)
 }
 
 // Matches update_dest_rect()
@@ -35,32 +42,101 @@ func (ref *image_ref) update_dest_rect(num_cols, num_rows uint32, cell cell_pixe
 	auto_cols, auto_rows := num_cols == 0, num_rows == 0
 	if auto_cols {
 		if auto_rows {
-			t := uint32(ref.src_width + float32(ref.cell_x_offset))
-			num_cols = t / cell.width
-			if t > num_cols*cell.width {
-				num_cols++
-			}
-		} else {
-			height_px := float64(cell.height*num_rows + ref.cell_y_offset)
+			num_cols = rounded_cell_extent(float64(ref.src_width)+float64(ref.cell_x_offset), cell.width)
+		} else if ref.src_height > 0 {
+			height_px := float64(cell.height)*float64(num_rows) + float64(ref.cell_y_offset)
 			width_px := height_px * float64(ref.src_width) / float64(ref.src_height)
-			num_cols = uint32(math.Ceil(width_px / float64(cell.width)))
+			num_cols = rounded_cell_extent(width_px, cell.width)
 		}
 	}
 	if auto_rows {
 		if auto_cols {
-			t := uint32(ref.src_height + float32(ref.cell_y_offset))
-			num_rows = t / cell.height
-			if t > num_rows*cell.height {
-				num_rows++
-			}
-		} else {
-			width_px := float64(cell.width*num_cols + ref.cell_x_offset)
+			num_rows = rounded_cell_extent(float64(ref.src_height)+float64(ref.cell_y_offset), cell.height)
+		} else if ref.src_width > 0 {
+			width_px := float64(cell.width)*float64(num_cols) + float64(ref.cell_x_offset)
 			height_px := width_px * float64(ref.src_height) / float64(ref.src_width)
-			num_rows = uint32(math.Ceil(height_px / float64(cell.height)))
+			num_rows = rounded_cell_extent(height_px, cell.height)
 		}
 	}
 	ref.effective_num_rows = num_rows
 	ref.effective_num_cols = num_cols
+}
+
+func rounded_cell_extent(pixels float64, cell uint32) uint32 {
+	return uint32(min(math.Ceil(pixels/float64(cell)), math.MaxUint32))
+}
+
+type placement_bounds struct{ left, top, right, bottom float64 }
+
+// The rectangle the renderer uses. Effective cell counts account for cursor
+// movement and can extend past it.
+func (ref *image_ref) bounds(col, row int64, cell cell_pixel_size) placement_bounds {
+	if ref.src_width <= 0 || ref.src_height <= 0 {
+		return placement_bounds{}
+	}
+	cw, ch := float64(cell.width), float64(cell.height)
+	x, y := float64(col)*cw, float64(row)*ch
+	left, top := x+float64(ref.cell_x_offset), y+float64(ref.cell_y_offset)
+	right, bottom := left+float64(ref.src_width), top+float64(ref.src_height)
+	if ref.num_cols != 0 {
+		right = x + float64(ref.num_cols)*cw
+		bottom = top + (right-left)*float64(ref.src_height)/float64(ref.src_width)
+	}
+	if ref.num_rows != 0 {
+		bottom = y + float64(ref.num_rows)*ch
+		if ref.num_cols == 0 {
+			right = left + (bottom-top)*float64(ref.src_width)/float64(ref.src_height)
+		}
+	}
+	return placement_bounds{left / cw, top / ch, right / cw, bottom / ch}
+}
+
+func (ref *image_ref) retained_bounds(col, row int64, cell cell_pixel_size) placement_bounds {
+	b := ref.bounds(col, row, cell)
+	h := b.bottom - b.top
+	b.top, b.bottom = b.top+h*ref.retained_top, b.top+h*ref.retained_bottom
+	return b
+}
+
+func (b placement_bounds) overlaps(left, top, right, bottom float64) bool {
+	return b.left < b.right && b.top < b.bottom && b.left < right && left < b.right && b.top < bottom && top < b.bottom
+}
+
+func (self *graphics_manager) root_placement(ref *image_ref) (root *image_ref, col, row int64) {
+	for depth := 0; ref.parent.img != 0; depth++ {
+		if depth == parent_depth_limit {
+			return nil, 0, 0
+		}
+		img := self.img_by_internal_id(ref.parent.img)
+		if img == nil {
+			return nil, 0, 0
+		}
+		col += int64(ref.parent.offset.x)
+		row += int64(ref.parent.offset.y)
+		ref = img.ref_by_internal_id(ref.parent.ref)
+		if ref == nil {
+			return nil, 0, 0
+		}
+	}
+	return ref, col, row
+}
+
+func (self *graphics_manager) resolved_bounds(ref *image_ref, view graphics_view) (placement_bounds, bool) {
+	root, col, row := self.root_placement(ref)
+	if root == nil {
+		return placement_bounds{}, false
+	}
+	x, y := int64(root.start_column), int64(root.start_row)
+	if root.is_virtual_ref {
+		var found bool
+		if view.virtual_origin != nil {
+			x, y, found = view.virtual_origin(root)
+		}
+		if !found {
+			return placement_bounds{}, false
+		}
+	}
+	return ref.retained_bounds(x+col, y+row, view.cell), true
 }
 
 // Whether the ref is of an image drawn in a cell, as Unicode placeholders do
@@ -188,8 +264,12 @@ func (self *graphics_manager) handle_put_command(g *GraphicsCommand, c *Cursor, 
 	ref.z_index = g.Z_index
 	ref.start_row = int32(c.Y)
 	ref.start_column = int32(c.X)
-	ref.cell_x_offset = min(g.Cell_x_offset, cell.width-1)
-	ref.cell_y_offset = min(g.Cell_y_offset, cell.height-1)
+	ref.rewrap_column_offset, ref.rewrap_row_offset = 0, 0
+	ref.rewrap_anchor_kind = image_anchor_cell
+	ref.requested_x_offset, ref.requested_y_offset = g.Cell_x_offset, g.Cell_y_offset
+	ref.cell_x_offset = min(ref.requested_x_offset, cell.width-1)
+	ref.cell_y_offset = min(ref.requested_y_offset, cell.height-1)
+	ref.retained_top, ref.retained_bottom = 0, 1
 	ref.num_cols = g.Num_cells
 	ref.num_rows = g.Num_lines
 	if img.client_id != 0 {
@@ -209,6 +289,7 @@ func (self *graphics_manager) handle_put_command(g *GraphicsCommand, c *Cursor, 
 	if ref.parent.img != 0 {
 		if !self.has_good_ancestry(ref) {
 			img.remove_ref(ref)
+			self.ancestry_dirty = true
 			return g.Id
 		}
 	} else if g.Cursor_movement != 1 && g.Unicode_placement == 0 {
@@ -221,212 +302,208 @@ func (self *graphics_manager) handle_put_command(g *GraphicsCommand, c *Cursor, 
 	return img.client_id
 }
 
-// Remove the placements the filter is true for and the images left without any that can be removed. Matches filter_refs()
-func (self *graphics_manager) filter_refs(
-	filter func(*image_ref, *graphics_image) bool, free_images, only_first_image, free_only_matched bool,
-) {
+// Mark matches before removing any, so a child is tested against its parent's
+// position when the command arrived.
+func (self *graphics_manager) filter_refs(filter delete_filter, free_images, free_only_matched bool) {
+	for _, img := range self.images {
+		for _, ref := range img.refs {
+			ref.selected = filter(ref, img)
+		}
+	}
 	for _, img := range slices.Clone(self.images) {
-		matched := false
-		img.refs = slices.DeleteFunc(img.refs, func(ref *image_ref) bool {
-			if filter(ref, img) {
-				matched = true
-				return true
-			}
-			return false
-		})
+		matched := self.remove_selected_refs(img)
 		if (!free_only_matched || matched) && len(img.refs) == 0 && (free_images || img.client_id == 0) {
 			self.remove_image(img)
 		}
-		if only_first_image && matched {
-			break
-		}
 	}
+	self.remove_orphaned_placements()
 }
 
-// Matches modify_refs()
-func (self *graphics_manager) modify_refs(filter func(*image_ref, *graphics_image) bool) {
+func (self *graphics_manager) remove_selected_refs(img *graphics_image) bool {
+	count := len(img.refs)
+	img.refs = slices.DeleteFunc(img.refs, func(ref *image_ref) bool {
+		if ref.selected && !ref.is_cell_image() {
+			self.ancestry_dirty = true
+		}
+		return ref.selected
+	})
+	return len(img.refs) < count
+}
+
+// Remove placements selected by filter. Images without a client id go with them.
+func (self *graphics_manager) modify_refs(filter delete_filter) {
 	for _, img := range slices.Clone(self.images) {
-		img.refs = slices.DeleteFunc(img.refs, func(ref *image_ref) bool { return filter(ref, img) })
+		for _, ref := range img.refs {
+			ref.selected = filter(ref, img)
+		}
+		self.remove_selected_refs(img)
 		if len(img.refs) == 0 && img.client_id == 0 && img.client_number == 0 {
-			// references have all scrolled off the history buffer and the image has no way to reference it
-			// to create new references so remove it.
 			self.remove_image(img)
 		}
 	}
+	self.remove_orphaned_placements()
 }
 
-// Matches scroll_filter_func()
-func (d *scroll_data) scroll_filter(ref *image_ref, _ *graphics_image) bool {
-	if ref.is_virtual_ref {
-		return false
+func (self *graphics_manager) remove_orphaned_placements() {
+	if !self.ancestry_dirty {
+		return
 	}
-	// A reverse scroll that does not pull lines back from the history leaves the history in place
-	if d.amt > 0 && !d.scroll_history && ref.start_row+int32(ref.effective_num_rows) <= 0 {
-		return false
+	for _, img := range slices.Clone(self.images) {
+		had_refs := len(img.refs) > 0
+		img.refs = slices.DeleteFunc(img.refs, func(ref *image_ref) bool {
+			if ref.parent.img == 0 {
+				return false
+			}
+			root, _, _ := self.root_placement(ref)
+			return root == nil
+		})
+		if had_refs && len(img.refs) == 0 {
+			self.remove_image(img)
+		}
 	}
-	ref.start_row += d.amt
-	// A cell image is tied to the placeholders on its line, which are lost when
-	// the line is scrolled off the bottom, so the ref must not come back on a
-	// later forward scroll.
-	if ref.is_cell_image() && ref.start_row > int32(d.margin_bottom) {
+	self.ancestry_dirty = false
+}
+
+func (ref *image_ref) move_by_rows(amt int32) {
+	ref.start_row = int32(max(math.MinInt32, min(math.MaxInt32, int64(ref.start_row)+int64(amt))))
+}
+
+// Record what survives of the original rectangle. Relative children still
+// measure from the original upper-left cell.
+func (ref *image_ref) clip_to_rows(img *graphics_image, col, row int64, top, bottom float64, cell cell_pixel_size) bool {
+	b := ref.bounds(col, row, cell)
+	h := b.bottom - b.top
+	if h <= 0 {
 		return true
 	}
-	return ref.start_row+int32(ref.effective_num_rows) <= d.limit
-}
-
-// Matches ref_within_region()
-func (ref *image_ref) within_region(margin_top, margin_bottom uint) bool {
-	return ref.start_row >= int32(margin_top) && ref.start_row+int32(ref.effective_num_rows)-1 <= int32(margin_bottom)
-}
-
-// Matches ref_outside_region()
-func (ref *image_ref) outside_region(margin_top, margin_bottom uint) bool {
-	return ref.start_row+int32(ref.effective_num_rows) <= int32(margin_top) || ref.start_row > int32(margin_bottom)
-}
-
-// The vertical scale factor mapping pixels in the destination rectangle on the screen to pixels in the source
-// rectangle. Matches src_pixels_per_screen_pixel()
-func (ref *image_ref) src_pixels_per_screen_pixel(cell cell_pixel_size) float32 {
-	var dest_height_px float32
-	if ref.num_rows != 0 {
-		dest_height_px = float32(ref.num_rows*cell.height) - float32(ref.cell_y_offset)
-	} else if ref.num_cols != 0 && ref.src_width > 0 {
-		dest_width_px := float32(ref.num_cols*cell.width) - float32(ref.cell_x_offset)
-		dest_height_px = dest_width_px * ref.src_height / ref.src_width
-	} else {
-		return 1 // rendered at native size
-	}
-	if dest_height_px > 0 {
-		return ref.src_height / dest_height_px
-	}
-	return 1
-}
-
-// Clip the image to the rows [top, bottom], only at the top or bottom as specified. Returns true if nothing of
-// the image is left. Matches clip_ref_to_rows()
-func (ref *image_ref) clip_to_rows(img *graphics_image, top, bottom int32, clip_top, clip_bottom bool, cell cell_pixel_size) bool {
-	if (clip_top && ref.start_row+int32(ref.effective_num_rows) <= top) || (clip_bottom && ref.start_row > bottom) {
+	first := max(ref.retained_top, (top-b.top)/h)
+	last := min(ref.retained_bottom, (bottom-b.top)/h)
+	if first >= last {
 		return true
 	}
-	scale := ref.src_pixels_per_screen_pixel(cell)
-	if clip_top && ref.start_row < top {
-		// image moved up
-		clipped_rows := uint32(top - ref.start_row)
-		clip_amt := scale * float32(cell.height*clipped_rows-ref.cell_y_offset)
-		if ref.src_height <= clip_amt {
-			return true
-		}
-		ref.src_y += clip_amt
-		ref.src_height -= clip_amt
-		ref.effective_num_rows -= clipped_rows
-		if ref.num_rows != 0 {
-			ref.num_rows -= clipped_rows
-		}
-		ref.cell_y_offset = 0
-		ref.update_src_rect(img)
-		ref.start_row += int32(clipped_rows)
+	if ref.parent.img == 0 && row-int64(ref.rewrap_row_offset) < int64(top) {
+		ref.rewrap_row_offset = int32(max(math.MinInt32, row-int64(top)))
+		ref.rewrap_column_offset = 0
+		ref.rewrap_anchor_kind = image_anchor_cell
 	}
-	if clip_bottom && ref.start_row+int32(ref.effective_num_rows)-1 > bottom {
-		// image moved down
-		clipped_rows := uint32(ref.start_row + int32(ref.effective_num_rows) - 1 - bottom)
-		// the last row may be only partially covered by the image,
-		// so calculate the clip amount from the height that remains visible
-		visible_height_px := float32(cell.height*(ref.effective_num_rows-clipped_rows)) - float32(ref.cell_y_offset)
-		new_src_height := scale * visible_height_px
-		if new_src_height <= 0 {
-			return true
-		}
-		if clip_amt := ref.src_height - new_src_height; clip_amt > 0 {
-			ref.src_height -= clip_amt
-		}
-		ref.effective_num_rows -= clipped_rows
-		if ref.num_rows != 0 {
-			ref.num_rows -= clipped_rows
-		}
+	if first != ref.retained_top || last != ref.retained_bottom {
+		ref.retained_top, ref.retained_bottom = first, last
 		ref.update_src_rect(img)
 	}
 	return false
 }
 
-// Matches scroll_filter_margins_func()
-func (d *scroll_data) scroll_filter_margins(cell cell_pixel_size) func(*image_ref, *graphics_image) bool {
-	return func(ref *image_ref, img *graphics_image) bool {
-		if ref.is_virtual_ref {
+func (self *graphics_manager) trim_history(oldest_row int64, cell cell_pixel_size) {
+	self.modify_refs(func(ref *image_ref, img *graphics_image) bool {
+		if ref.is_virtual_ref || ref.parent.img != 0 || int64(ref.start_row) >= oldest_row {
 			return false
 		}
-		// Lines scrolled out of a region at the top of the screen still enter the history and
-		// lines popped from the history move it down, so a cell image whose line is in the
-		// history moves with it.
-		if d.scroll_history && ref.is_cell_image() && ref.start_row+int32(ref.effective_num_rows) <= 0 {
-			ref.start_row += d.amt
-			return ref.start_row+int32(ref.effective_num_rows) <= d.limit
-		}
-		if ref.within_region(d.margin_top, d.margin_bottom) {
-			ref.start_row += d.amt
-			if ref.outside_region(d.margin_top, d.margin_bottom) {
-				return true
-			}
-			// Clip the image if scrolling has resulted in part of it being outside the page area
-			if ref.clip_to_rows(img, int32(d.margin_top), int32(d.margin_bottom), true, true, cell) {
-				return true
-			}
-			return ref.outside_region(d.margin_top, d.margin_bottom)
-		}
-		return false
-	}
+		return ref.clip_to_rows(img, int64(ref.start_column), int64(ref.start_row), float64(oldest_row), math.Inf(1), cell)
+	})
 }
 
-// Move the placements as the screen scrolls. Matches grman_scroll_images()
-func (self *graphics_manager) scroll_images(d *scroll_data, cell cell_pixel_size) {
-	if len(self.images) == 0 {
+func (self *graphics_manager) discard_placements(refs []*image_ref) {
+	if len(refs) == 0 {
 		return
 	}
-	if d.has_margins {
-		self.modify_refs(d.scroll_filter_margins(cell))
-	} else {
-		self.modify_refs(d.scroll_filter)
+	discarded := make(map[*image_ref]bool, len(refs))
+	for _, ref := range refs {
+		discarded[ref] = true
 	}
+	self.modify_refs(func(ref *image_ref, _ *graphics_image) bool { return discarded[ref] })
 }
 
-// Whether the manager has any images
-func (self *graphics_manager) has_any_images() bool { return len(self.images) > 0 }
-
-// Remove the placements that are on the screen, and the images that have no placements, if all also those that have
-// an id and the ones in the history. Matches grman_clear()
-func (self *graphics_manager) clear(all bool) {
-	filter := func(ref *image_ref, _ *graphics_image) bool {
-		if ref.is_virtual_ref {
-			return false
-		}
-		return all || ref.start_row+int32(ref.effective_num_rows) > 0
+// Matches grman_scroll_images().
+func (self *graphics_manager) scroll_images(d *scroll_data, cell cell_pixel_size) {
+	if !d.has_margins {
+		self.modify_refs(func(ref *image_ref, _ *graphics_image) bool {
+			if ref.is_virtual_ref || ref.parent.img != 0 {
+				return false
+			}
+			b := ref.retained_bounds(int64(ref.start_column), int64(ref.start_row), cell)
+			if d.amt > 0 && !d.scroll_history && b.bottom <= 0 {
+				return false
+			}
+			ref.move_by_rows(d.amt)
+			return ref.is_cell_image() && int64(ref.start_row) > int64(d.margin_bottom)
+		})
+		return
 	}
-	self.filter_refs(filter, true, false, false)
-}
-
-// The rows lost when the screen was resized, the placements move up with the rest of the content. Matches grman_resize()
-func (self *graphics_manager) resize(old_columns, columns, num_content_lines_before, num_content_lines_after uint) {
-	if columns == old_columns && num_content_lines_before > num_content_lines_after {
-		vertical_shrink_size := int32(num_content_lines_before - num_content_lines_after)
-		for _, img := range self.images {
-			for _, ref := range img.refs {
-				if ref.is_virtual_ref || ref.is_cell_image() {
-					continue
-				}
-				ref.start_row -= vertical_shrink_size
+	top, bottom := float64(d.margin_top), float64(d.margin_bottom+1)
+	inside := func(ref *image_ref) bool {
+		b := ref.retained_bounds(int64(ref.start_column), int64(ref.start_row), cell)
+		return top <= b.top && b.bottom <= bottom && b.top < b.bottom
+	}
+	// Clip descendants while the roots still have their pre-scroll positions.
+	for _, img := range self.images {
+		for _, ref := range img.refs {
+			if ref.parent.img == 0 {
+				continue
+			}
+			ref.selected = false
+			root, col, row := self.root_placement(ref)
+			if root != nil && !root.is_virtual_ref && inside(root) {
+				col += int64(root.start_column)
+				row += int64(root.start_row) + int64(d.amt)
+				ref.selected = ref.clip_to_rows(img, col, row, top, bottom, cell)
 			}
 		}
 	}
+	self.modify_refs(func(ref *image_ref, img *graphics_image) bool {
+		if ref.is_virtual_ref {
+			return false
+		}
+		if ref.parent.img != 0 {
+			return ref.selected
+		}
+		if d.scroll_history && ref.retained_bounds(int64(ref.start_column), int64(ref.start_row), cell).bottom <= 0 {
+			ref.move_by_rows(d.amt)
+		} else if inside(ref) {
+			ref.move_by_rows(d.amt)
+			return ref.clip_to_rows(img, int64(ref.start_column), int64(ref.start_row), top, bottom, cell)
+		}
+		return false
+	})
+}
+
+func (self *graphics_manager) has_any_images() bool { return len(self.images) > 0 }
+
+// A full display erase includes placements clipped out of the active page.
+func (self *graphics_manager) clear(all bool, view graphics_view) {
+	self.filter_refs(func(ref *image_ref, _ *graphics_image) bool {
+		if ref.is_virtual_ref {
+			return false
+		}
+		if all {
+			return true
+		}
+		bounds, resolved := self.resolved_bounds(ref, view)
+		return !resolved || bounds.bottom > 0
+	}, true, false)
+}
+
+// Matches grman_collect_image_positions().
+func (self *graphics_manager) collect_image_positions() []tracked_image_position {
+	var positions []tracked_image_position
+	for _, img := range self.images {
+		for _, ref := range img.refs {
+			if !ref.is_virtual_ref && !ref.is_cell_image() && ref.parent.img == 0 {
+				positions = append(positions, tracked_image_position{ref: ref, row_offset: ref.rewrap_row_offset})
+			}
+		}
+	}
+	return positions
 }
 
 // Matches grman_rescale()
 func (self *graphics_manager) rescale(cell cell_pixel_size) {
 	for _, img := range self.images {
 		for _, ref := range img.refs {
-			if ref.is_virtual_ref || ref.is_cell_image() {
+			if ref.is_cell_image() {
 				continue
 			}
-			ref.cell_x_offset = min(ref.cell_x_offset, cell.width-1)
-			ref.cell_y_offset = min(ref.cell_y_offset, cell.height-1)
+			ref.cell_x_offset = min(ref.requested_x_offset, cell.width-1)
+			ref.cell_y_offset = min(ref.requested_y_offset, cell.height-1)
 			ref.update_dest_rect(ref.num_cols, ref.num_rows, cell)
 		}
 	}
@@ -462,43 +539,38 @@ func id_range_filter(g *GraphicsCommand) func(*graphics_image) bool {
 	}
 }
 
-// The placements that cover the column x, which is 1 based. Matches x_filter_func()
-func x_filter(x uint32) delete_filter {
-	return noncell_filter(func(ref *image_ref) bool {
-		return ref.start_column <= int32(x)-1 && int32(x)-1 < int32(uint32(ref.start_column)+ref.effective_num_cols)
-	})
-}
-
-// Matches y_filter_func()
-func y_filter(y uint32) delete_filter {
-	return noncell_filter(func(ref *image_ref) bool {
-		return ref.start_row <= int32(y)-1 && int32(y)-1 < int32(uint32(ref.start_row)+ref.effective_num_rows)
-	})
-}
-
 // Matches z_filter_func()
 func z_filter(z int32) delete_filter {
 	return noncell_filter(func(ref *image_ref) bool { return ref.z_index == z })
 }
 
-// Matches point_filter_func()
-func point_filter(x, y uint32) delete_filter {
-	xf, yf := x_filter(x), y_filter(y)
-	return func(ref *image_ref, img *graphics_image) bool {
-		return xf(ref, img) && yf(ref, img)
+func (self *graphics_manager) spatial_delete_filter(action byte, g *GraphicsCommand, c *Cursor, view graphics_view) delete_filter {
+	x, y := float64(g.X_offset)-1, float64(g.Y_offset)-1
+	if action == 'c' || action == 'C' {
+		x, y = float64(c.X), float64(c.Y)
 	}
-}
-
-// Matches point3d_filter_func()
-func point3d_filter(x, y uint32, z int32) delete_filter {
-	pf, zf := point_filter(x, y), z_filter(z)
-	return func(ref *image_ref, img *graphics_image) bool {
-		return zf(ref, img) && pf(ref, img)
-	}
+	return noncell_filter(func(ref *image_ref) bool {
+		bounds, resolved := self.resolved_bounds(ref, view)
+		if !resolved {
+			return false
+		}
+		switch action {
+		case 'a', 'A':
+			return bounds.overlaps(0, 0, float64(view.columns), float64(view.lines))
+		case 'x', 'X':
+			return bounds.overlaps(x, math.Inf(-1), x+1, math.Inf(1))
+		case 'y', 'Y':
+			return bounds.overlaps(math.Inf(-1), y, math.Inf(1), y+1)
+		case 'q', 'Q':
+			return ref.z_index == g.Z_index && bounds.overlaps(x, y, x+1, y+1)
+		default:
+			return bounds.overlaps(x, y, x+1, y+1)
+		}
+	})
 }
 
 // The d action, sets is_dirty if anything on screen changed. Matches handle_delete_command()
-func (self *graphics_manager) handle_delete_command(g *GraphicsCommand, c *Cursor) {
+func (self *graphics_manager) handle_delete_command(g *GraphicsCommand, c *Cursor, view graphics_view) {
 	if self.currently_loading.loading_for.image_id != 0 {
 		self.free_load_data()
 	}
@@ -530,32 +602,24 @@ func (self *graphics_manager) handle_delete_command(g *GraphicsCommand, c *Curso
 	}
 	upper := action >= 'A' && action <= 'Z'
 	delete_refs := func(filter delete_filter, free_images bool) {
-		self.filter_refs(filter, free_images, false, true)
+		self.filter_refs(filter, free_images, true)
 		self.is_dirty = true
 	}
 	switch action {
-	case 'a', 'A':
-		delete_refs(noncell_filter(func(ref *image_ref) bool { return ref.start_row+int32(ref.effective_num_rows) > 0 }), upper)
+	case 'a', 'A', 'p', 'P', 'q', 'Q', 'x', 'X', 'y', 'Y', 'c', 'C':
+		delete_refs(self.spatial_delete_filter(action, g, c, view), upper)
 	case 'i', 'I':
 		delete_refs(id_filter(g), upper)
 	case 'r', 'R':
 		in_range := id_range_filter(g)
 		delete_refs(func(_ *image_ref, img *graphics_image) bool { return in_range(img) }, upper)
-	case 'p', 'P':
-		delete_refs(point_filter(g.X_offset, g.Y_offset), upper)
-	case 'q', 'Q':
-		delete_refs(point3d_filter(g.X_offset, g.Y_offset, g.Z_index), upper)
-	case 'x', 'X':
-		delete_refs(x_filter(g.X_offset), upper)
-	case 'y', 'Y':
-		delete_refs(y_filter(g.Y_offset), upper)
 	case 'z', 'Z':
 		delete_refs(z_filter(g.Z_index), upper)
-	case 'c', 'C':
-		delete_refs(point_filter(uint32(c.X)+1, uint32(c.Y)+1), action == 'C')
 	case 'n', 'N':
 		if img := self.img_by_client_number(g.Image_number); img != nil {
+			count := len(img.refs)
 			img.refs = slices.DeleteFunc(img.refs, func(ref *image_ref) bool { return g.Placement_id == 0 || g.Placement_id == ref.client_id })
+			self.ancestry_dirty = self.ancestry_dirty || len(img.refs) < count
 			if len(img.refs) == 0 && (action == 'N' || img.client_id == 0) {
 				self.remove_image(img)
 			}
@@ -572,7 +636,7 @@ func (self *graphics_manager) handle_delete_command(g *GraphicsCommand, c *Curso
 
 // Handle a graphics command, returns the response to send to the client, if any, and whether anything on screen
 // changed. The cursor is moved if the command places an image. Matches grman_handle_command()
-func (self *graphics_manager) handle_command(g *GraphicsCommand, payload []byte, c *Cursor, cell cell_pixel_size) (ret string, is_dirty bool) {
+func (self *graphics_manager) handle_command(g *GraphicsCommand, payload []byte, c *Cursor, view graphics_view) (ret string, is_dirty bool) {
 	self.command_response = ""
 	self.is_dirty = false
 	if g.Id != 0 && g.Image_number != 0 {
@@ -612,14 +676,15 @@ func (self *graphics_manager) handle_command(g *GraphicsCommand, payload []byte,
 		if g.Quiet != 0 {
 			lg.Quiet = g.Quiet
 		}
+		self.remove_orphaned_placements()
+		if lg.Action == 'T' && image != nil && image.root_frame_data_loaded {
+			lc := *lg
+			self.handle_put_command(&lc, c, image, view.cell)
+		}
 		if is_query {
 			ret = self.finish_command_response(&GraphicsCommand{Id: q_iid, Quiet: g.Quiet}, image != nil)
 		} else {
 			ret = self.finish_command_response(lg, image != nil)
-		}
-		if lg.Action == 'T' && image != nil && image.root_frame_data_loaded {
-			lc := *lg
-			self.handle_put_command(&lc, c, image, cell)
 		}
 		var added_image_id uint64
 		if image != nil {
@@ -680,12 +745,12 @@ func (self *graphics_manager) handle_command(g *GraphicsCommand, payload []byte,
 			self.report_error("Put graphics command without image id or number")
 			return "", false
 		}
-		image_id := self.handle_put_command(g, c, nil, cell)
+		image_id := self.handle_put_command(g, c, nil, view.cell)
 		rg := *g
 		rg.Id = image_id
 		ret = self.finish_command_response(&rg, true)
 	case 'd':
-		self.handle_delete_command(g, c)
+		self.handle_delete_command(g, c, view)
 	case 'c':
 		if g.Id == 0 && g.Image_number == 0 {
 			self.report_error("Compose frame data command without image id or number")
@@ -706,10 +771,11 @@ func (self *graphics_manager) handle_command(g *GraphicsCommand, payload []byte,
 	default:
 		self.report_error("Unknown graphics command action: %c", action)
 	}
+	self.remove_orphaned_placements()
 	return ret, self.is_dirty
 }
 
 // Remove the placements made with Unicode placeholders. Matches grman_remove_all_cell_images()
 func (self *graphics_manager) remove_all_cell_images() {
-	self.filter_refs(func(ref *image_ref, _ *graphics_image) bool { return ref.is_cell_image() }, false, false, true)
+	self.filter_refs(func(ref *image_ref, _ *graphics_image) bool { return ref.is_cell_image() }, false, true)
 }

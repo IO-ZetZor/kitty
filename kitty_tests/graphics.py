@@ -203,6 +203,15 @@ def make_send_command(screen):
     return li
 
 
+def placement_origins(screen, cw, ch, scrolled_by=0):
+    dx, dy = 2 / screen.columns, 2 / screen.lines
+    layers = screen.grman.update_layers(scrolled_by, -1, -1, dx, dy, screen.columns, screen.lines, cw, ch)
+    return [
+        (round((r['left'] + 1) / dx, 5), round((r['top'] + 1) / dy - scrolled_by, 5))
+        for r in (layer['dest_rect'] for layer in layers)
+    ]
+
+
 class TestGraphics(BaseTest):
     def test_shared_data(self):
         self.run_shared_tests('graphics_tests.json')
@@ -806,6 +815,242 @@ class TestGraphics(BaseTest):
         s.draw('\U0010eeee\u0305\u0305\U0010eeee\u0305\u030d')
         s.update_only_line_graphics_data()
         self.ae(positions(), {(1, 5): {'x': 2, 'y': 2}, (1, 2): {'x': 3, 'y': 4}})
+
+    def test_image_placement_during_reflow(self):
+        cw, ch = 10, 20
+        s, _, _, put_image, _, _, _ = put_helpers(self, cw, ch, lines=6, scrollback=20, options={
+            'scrollback_fill_enlarged_window': True,
+        })
+
+        def assert_placement(column, row, rows, scrolled_by=0):
+            dx, dy = 2 / s.columns, 2 / s.lines
+            layer, = s.grman.update_layers(scrolled_by, -1, -1, dx, dy, s.columns, s.lines, cw, ch)
+            rect = layer['dest_rect']
+            self.assertAlmostEqual((rect['left'] + 1) / dx, column, places=5)
+            self.assertAlmostEqual((rect['top'] + 1) / dy, row + scrolled_by, places=5)
+            self.assertAlmostEqual((rect['bottom'] - rect['top']) / dy, rows, places=5)
+
+        # Start with the top of the image in scrollback and the rest on screen.
+        parse_bytes(s, b'img\r\n')
+        put_image(s, 2 * cw, 3 * ch)
+        parse_bytes(s, b'\r\nabcdefghij\r\n\r\n\r\n')
+        self.ae(str(s.historybuf.line(1)), 'img')
+        assert_placement(0, -1, 3, scrolled_by=1)
+        s.resize(6, 6)
+        self.ae(str(s.historybuf.line(2)), 'img')
+        assert_placement(0, -2, 3, scrolled_by=2)
+        s.resize(6, 10)
+        self.ae(str(s.historybuf.line(1)), 'img')
+        assert_placement(0, -1, 3, scrolled_by=1)
+
+        s.reset()
+        s.draw('abcdefghijklmnop')
+        s.cursor_position(2, 3)
+        put_image(s, cw, ch, cursor_movement=1)
+        assert_placement(2, 1, 1)
+        s.resize(6, 15)
+        assert_placement(12, 0, 1)
+        s.resize(6, 10)
+        assert_placement(2, 1, 1)
+
+        # Shrinking the alternate screen crops its bottom. The hidden main
+        # screen still rewraps into scrollback.
+        s.reset()
+        put_image(s, cw, 3 * ch, cursor_movement=1)
+        s.draw('img')
+        s.cursor_position(6, 1)
+        s.draw('bottom')
+        parse_bytes(s, b'\x1b[?1049h')
+        s.cursor_position(2, 3)
+        put_image(s, cw, ch, cursor_movement=1)
+        s.cursor_position(6, 1)
+        s.draw('bottom')
+        s.resize(4, 10)
+        assert_placement(2, 1, 1)
+        parse_bytes(s, b'\x1b[?1049l')
+        self.ae(str(s.historybuf.line(1)), 'img')
+        assert_placement(0, -2, 3, scrolled_by=2)
+
+    def test_image_in_left_padding_after_extreme_resize(self):
+        cw, ch = 10, 20
+        lines, cols = 16, 100
+        s, _, _, put_image, _, _, rect_eq = put_helpers(self, cw, ch, cols=cols, lines=lines, scrollback=512)
+        parse_bytes(s, b'\x1b[2C')
+        put_image(s, cw, ch, num_cols=24, num_lines=12, cursor_movement=1)
+        labels = (b'System', b'Kernel 7.0', b'Uptime 10 minutes')
+        parse_bytes(s, b'\r' + b''.join(b'\x1b[29C' + label + b'\r\n' for label in labels))
+
+        # Fastfetch uses cursor advances to pad the text beside its logo.
+        # At one column the padding fills whole rows.
+        sizes = ((lines, cols), (8, 28), (5, 17), (4, 4), (2, 1), (4, 4), (lines, cols))
+        for rows, columns in sizes:
+            with self.subTest(rows=rows, columns=columns):
+                s.resize(rows, columns)
+                n = s.historybuf.count
+                dx, dy = 2 / columns, 2 / rows
+                y, x = divmod(2, columns)
+                scroll_delta = max(0, y - rows + 1)
+                y -= scroll_delta
+                layer, = s.grman.update_layers(n - scroll_delta, -1, -1, dx, dy, columns, rows, cw, ch)
+                rect_eq(layer['dest_rect'], -1 + x * dx, -1 + y * dy, -1 + (x + 24) * dx, -1 + (y + 12) * dy)
+                if columns == cols:
+                    for y, label in enumerate(labels):
+                        line = s.historybuf.line(n - y - 1) if y < n else s.line(y - n)
+                        self.ae(str(line), ' ' * 29 + label.decode('ascii'))
+
+    def test_image_on_continuation_space(self):
+        cw, ch = 10, 20
+        s, _, _, put_image, _, _, _ = put_helpers(self, cw, ch, cols=4, lines=8)
+        s.draw('abcd ef')
+        s.cursor_position(2, 1)
+        put_image(s, cw, ch, id=42, cursor_movement=1)
+        s.cursor_position(1, 1)
+        for columns, position in ((4, (0, 1)), (8, (4, 0)), (1, (0, 4)), (8, (4, 0)), (4, (0, 1))):
+            s.resize(8, columns)
+            self.ae(placement_origins(s, cw, ch), [position])
+        self.ae([str(s.line(y)) for y in range(2)], ['abcd', ' ef'])
+
+    def test_resize_restores_the_images_of_copied_prompt_rows(self):
+        cw, ch = 10, 20
+        s, _, _, put_image, _, _, _ = put_helpers(self, cw, ch, cols=12, lines=6, scrollback=24)
+        parse_bytes(s, b'Before\r\n\x1b]133;A\x07one\r\ntwo\r\nthree\r\nfour\r\nfive')
+        for y in range(1, 6):
+            s.cursor_position(y + 1, 1)
+            put_image(s, cw, ch, id=40 + y, cursor_movement=1)
+        s.cursor_position(6, 5)
+        s.resize(2, 12)
+        self.ae([str(s.line(y)) for y in range(2)], ['one', 'two'])
+        layers = s.grman.update_layers(0, -1, -1, 2 / s.columns, 2 / s.lines, s.columns, s.lines, cw, ch)
+        self.ae([layer['image_id'] for layer in layers], [s.grman.image_for_client_id(i)['internal_id'] for i in (41, 42)])
+        self.ae(placement_origins(s, cw, ch), [(0, 0), (0, 1)])
+
+    def test_resize_evicts_a_relative_placement_with_its_root(self):
+        cw, ch = 10, 20
+        s, _, _, put_image, put_ref, _, _ = put_helpers(self, cw, ch, cols=10, lines=6, scrollback=6)
+        s.draw('A')
+        s.cursor_position(1, 1)
+        put_image(s, cw, ch, id=42, placement_id=5, cursor_movement=1)
+        put_image(s, cw, ch, id=43, parent_id=42, parent_placement_id=5, offset_from_parent_y=36)
+        parse_bytes(s, b'\r\n0123456789\r\n0123456789\r\n0123456789\r\n0123456789')
+        s.resize(2, 1)
+        self.ae(put_ref(s, id=42, parent_id=42, parent_placement_id=5)[1][0], 'ENOPARENT')
+        self.assertIsNone(s.grman.image_for_client_id(43))
+        self.ae(placement_origins(s, cw, ch), [])
+
+    def test_delete_visible_preserves_placements_hidden_by_resize(self):
+        cw, ch = 10, 20
+        s, _, _, put_image, _, _, _ = put_helpers(self, cw, ch, cols=10, lines=6)
+        parse_bytes(s, b'\x1b[?1049h')
+        s.cursor_position(5, 8)
+        put_image(s, cw, ch, id=42, cursor_movement=1)
+        s.resize(3, 3)
+        send_command(s, 'a=d,d=A')
+        s.resize(6, 10)
+        self.ae(placement_origins(s, cw, ch), [(7, 4)])
+        s.resize(3, 3)
+        parse_bytes(s, b'\x1b[2J')
+        s.resize(6, 10)
+        self.ae(placement_origins(s, cw, ch), [])
+
+    def test_resize_preserves_inferred_placeholder_tiles(self):
+        cw, ch = 10, 20
+        s, _, _, put_image, _, _, _ = put_helpers(self, cw, ch, cols=6, lines=8)
+        s.apply_sgr('38;5;42')
+        placeholders = '\U0010eeee\u0305\u0305\U0010eeee\U0010eeee'
+        s.draw(placeholders)
+        s.resize(8, 1)
+        put_image(s, 3 * cw, ch, id=42, num_cols=3, num_lines=1, unicode_placeholder=1)
+        s.update_only_line_graphics_data()
+        layers = s.grman.update_layers(0, -1, -1, 2, 2 / s.lines, 1, s.lines, cw, ch)
+        self.ae(len(layers), 3)
+        for layer, index in zip(sorted(layers, key=lambda layer: layer['dest_rect']['top']), range(3)):
+            self.assertAlmostEqual(layer['src_rect']['left'], index / 3, places=6)
+        s.resize(8, 6)
+        self.ae(str(s.line(0)), placeholders)
+        parse_bytes(s, b'\x1b[1;1H\x1b[X')
+        s.update_only_line_graphics_data()
+        layer, = s.grman.update_layers(0, -1, -1, 2 / 6, 2 / s.lines, 6, s.lines, cw, ch)
+        self.ae(layer['src_rect']['left'], 0)
+        self.assertAlmostEqual(layer['src_rect']['right'], 2 / 3, places=6)
+
+    def test_resize_resolves_a_virtual_parent_in_unvisited_history(self):
+        cw, ch = 10, 20
+        s, _, _, put_image, _, _, _ = put_helpers(self, cw, ch, cols=8, lines=8, scrollback=20)
+        put_image(s, cw, ch, id=42, num_cols=1, num_lines=1, unicode_placeholder=1)
+        put_image(s, cw, ch, id=43, parent_id=42, offset_from_parent_y=4, z=5)
+        s.apply_sgr('38;5;42')
+        s.draw('\U0010eeee\u0305')
+        s.cursor_position(8, 1)
+        for _ in range(3):
+            s.index()
+        s.resize(8, 9)
+        s.update_only_line_graphics_data()
+        self.ae(placement_origins(s, cw, ch), [(0, 1)])
+
+    def test_image_in_wrapped_line_padding(self):
+        cw, ch = 10, 20
+        # The wide character leaves the last cell blank. Widening fills it
+        # with text, so the image needs to remember where the gap was.
+        for continuation in (False, True):
+            with self.subTest(continuation=continuation):
+                s, _, _, put_image, put_ref, _, _ = put_helpers(self, cw, ch, cols=4, lines=16)
+                s.draw('wxyzabc界' if continuation else 'abc界')
+                row = int(continuation)
+                s.cursor_position(row + 1, 4)
+                put_image(s, cw, ch, id=42, placement_id=1, cursor_movement=1, cell_x_off=2, cell_y_off=3)
+                s.cursor_position(4, 1)
+                for cols, origin in (
+                    (4, (3.2, row + 0.15)), (10, (3.2 + 4 * row, 0.15)),
+                    (4, (3.2, row + 0.15)), (1, (1.2, 6.15) if continuation else (3.2, 0.15)),
+                    (4, (3.2, row + 0.15)),
+                ):
+                    s.resize(s.lines, cols)
+                    self.ae(placement_origins(s, cw, ch), [origin], f'{cols} columns')
+
+                # Replacing the placement clears its saved column offset.
+                s.cursor_position(1, 2)
+                put_ref(s, id=42, placement_id=1, z=-1, cursor_movement=1)
+                s.resize(s.lines, 1)
+                self.ae(placement_origins(s, cw, ch), [(0, 1)])
+                s.resize(s.lines, 4)
+                self.ae(placement_origins(s, cw, ch), [(1, 0)])
+
+    def test_unicode_placeholder_join_after_resize(self):
+        cw, ch = 10, 20
+        s, _, _, put_image, _, _, _ = put_helpers(self, cw, ch, cols=4, lines=8)
+        put_image(s, cw, ch, id=42, num_cols=1, num_lines=1, unicode_placeholder=1)
+        put_image(s, cw, ch, id=43, parent_id=42, offset_from_parent_x=1)
+        s.draw('abcd')
+        s.apply_sgr('38;5;42')
+        s.draw('\U0010eeee\u0305\u0305')
+        s.apply_sgr('0')
+        # The placeholder moves onto a row that started out as plain text.
+        for cols, pos in ((4, [(0, 1), (1, 1)]), (8, [(4, 0), (5, 0)]), (1, [(0, 4), (1, 4)]), (4, [(0, 1), (1, 1)])):
+            s.resize(s.lines, cols)
+            s.update_only_line_graphics_data()
+            self.ae(placement_origins(s, cw, ch), pos, f'{cols} columns')
+
+    def test_relative_image_scroll_after_resize(self):
+        cw, ch = 10, 20
+        s, _, _, put_image, _, _, _ = put_helpers(self, cw, ch, cols=8, lines=6, scrollback=7)
+        s.cursor_position(5, 1)
+        s.draw('parent')
+        s.carriage_return()
+        put_image(s, cw, 2 * ch, id=42, placement_id=5, cursor_movement=1)
+        # Create the child from a row that will leave scrollback first.
+        s.cursor_position(1, 1)
+        put_image(s, cw, ch, id=43, parent_id=42, parent_placement_id=5, offset_from_parent_x=1)
+        s.cursor_position(6, 1)
+        s.draw('end')
+        self.ae(placement_origins(s, cw, ch), [(0, 4), (1, 4)])
+        s.resize(4, 4)
+        self.ae(placement_origins(s, cw, ch), [(0, 1), (1, 1)])
+        for _ in range(8):
+            s.index()
+        self.ae(placement_origins(s, cw, ch, s.historybuf.count), [(0, -7), (1, -7)])
+        s.index(), s.index()
+        self.ae(placement_origins(s, cw, ch, s.historybuf.count), [])
+        self.assertIsNone(s.grman.image_for_client_id(43))
 
     def test_unicode_placeholders(self):
         # This test tests basic image placement using unicode placeholders

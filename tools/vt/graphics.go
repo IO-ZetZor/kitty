@@ -56,10 +56,15 @@ type image_and_frame struct {
 type image_ref struct {
 	src_width, src_height, src_x, src_y                                                      float32
 	cell_x_offset, cell_y_offset, num_cols, num_rows, effective_num_rows, effective_num_cols uint32
+	requested_x_offset, requested_y_offset                                                   uint32
+	retained_top, retained_bottom                                                            float64
 	z_index                                                                                  int32
 	start_row, start_column                                                                  int32
+	rewrap_column_offset, rewrap_row_offset                                                  int32
+	rewrap_anchor_kind                                                                       image_anchor_kind
 	client_id                                                                                uint32
 	src_rect                                                                                 image_rect
+	selected                                                                                 bool
 	// The internal id of the virtual ref a cell image was created from, which is a cell image if this is not zero
 	virtual_ref_id uint64
 	// Virtual refs are not displayed but are prototypes for the refs placed using Unicode placeholders
@@ -129,7 +134,8 @@ type graphics_manager struct {
 	// Counts the use of images
 	clock uint64
 	// Whether the command being handled changed something shown on the screen, matches the is_dirty argument in C
-	is_dirty bool
+	is_dirty       bool
+	ancestry_dirty bool
 	// The policy for reading files, owned by the Screen
 	policy *ImageFilePolicy
 }
@@ -273,6 +279,7 @@ func (self *graphics_manager) free_image_resources(img *graphics_image) {
 		self.remove_from_cache(image_and_frame{img.internal_id, f.id})
 	}
 	img.extra_frames = nil
+	self.ancestry_dirty = self.ancestry_dirty || len(img.refs) != 0
 	img.refs = nil
 	if img.used_storage <= self.used_storage {
 		self.used_storage -= img.used_storage

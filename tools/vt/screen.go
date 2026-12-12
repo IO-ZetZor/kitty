@@ -72,6 +72,7 @@ type Screen struct {
 	last_visited_prompt   last_visited_prompt_state
 	// The images placed on the main and alternate screens, grman is the one of the screen in use
 	main_grman, alt_grman, grman *graphics_manager
+	resizing_graphics            bool
 	// What the program may have the terminal read when it transmits images in files, by default everything
 	ImageFilePolicy ImageFilePolicy
 	// Whether any multiline chars (scale > 1) were drawn since the last reset
@@ -155,8 +156,9 @@ func (self *Screen) reset_state(is_hard_reset bool) {
 		self.main_linebuf.Clear()
 		self.alt_linebuf.Clear()
 		self.historybuf.Clear()
-		self.main_grman.clear(false) // dont delete images in scrollback
-		self.alt_grman.clear(true)
+		self.main_grman.clear(false, self.graphics_view())
+		self.main_grman.trim_history(0, self.cell_pixel_size())
+		self.alt_grman.clear(true, self.graphics_view())
 		self.Hyperlinks.Clear()
 	}
 	self.Modes = ScreenModes{DECAWM: true, DECTCEM: true, DECARM: true}
@@ -413,7 +415,7 @@ func (self *Screen) toggle_screen_buffer(save_cursor, clear_alt_screen bool) {
 	if to_alt {
 		if clear_alt_screen {
 			self.alt_linebuf.Clear()
-			self.alt_grman.clear(true)
+			self.alt_grman.clear(true, self.graphics_view())
 		}
 		if save_cursor {
 			self.SaveCursor()

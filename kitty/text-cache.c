@@ -14,6 +14,15 @@ typedef struct Chars {
 } Chars;
 static_assert(sizeof(Chars) == sizeof(void *) + sizeof(size_t), "reorder Chars");
 
+// Placeholder entries append the packed row/id and column to their text.
+// The flag in count marks the extra words; text_length strips it.
+#define PLACEHOLDER_ENTRY (SIZE_MAX / 2 + 1)
+static inline size_t
+text_length(Chars k) { return k.count & ~PLACEHOLDER_ENTRY; }
+
+static inline size_t
+entry_length(Chars k) { return text_length(k) + ((k.count & PLACEHOLDER_ENTRY) ? 2 : 0); }
+
 // Entries bound to a glyph registered with the glyph protocol are rare, so
 // they are kept out of the main map, to not slow down the common case. They
 // are interned in a separate map, keyed by their text and glyph.
@@ -69,11 +78,11 @@ typedef struct TextCache {
 } TextCache;
 static uint64_t
 hash_chars(Chars k) {
-    return vt_hash_bytes(k.chars, sizeof(k.chars[0]) * k.count);
+    return vt_hash_bytes(k.chars, sizeof(k.chars[0]) * entry_length(k));
 }
 static bool
 cmpr_chars(Chars a, Chars b) {
-    return a.count == b.count && memcmp(a.chars, b.chars, sizeof(a.chars[0]) * a.count) == 0;
+    return a.count == b.count && memcmp(a.chars, b.chars, sizeof(a.chars[0]) * entry_length(a)) == 0;
 }
 static uint64_t
 hash_bound_chars(BoundChars k) {
@@ -165,7 +174,7 @@ tc_first_char_at_index(const TextCache *self, char_type idx) {
 
 char_type
 tc_last_char_at_index(const TextCache *self, char_type idx) {
-    if (self->array.count > idx) return self->array.items[idx].chars[self->array.items[idx].count - 1];
+    if (self->array.count > idx) return self->array.items[idx].chars[text_length(self->array.items[idx]) - 1];
     return 0;
 }
 
@@ -173,8 +182,8 @@ tc_last_char_at_index(const TextCache *self, char_type idx) {
 void
 tc_chars_at_index(const TextCache *self, char_type idx, ListOfChars *ans) {
     if (self->array.count > idx) {
-        ensure_space_for_chars(ans, self->array.items[idx].count);
-        ans->count = self->array.items[idx].count;
+        ans->count = text_length(self->array.items[idx]);
+        ensure_space_for_chars(ans, ans->count);
         memcpy(ans->chars, self->array.items[idx].chars, sizeof(ans->chars[0]) * ans->count);
     } else {
         ans->count = 0;
@@ -184,7 +193,7 @@ tc_chars_at_index(const TextCache *self, char_type idx, ListOfChars *ans) {
 bool
 tc_chars_at_index_without_alloc(const TextCache *self, char_type idx, ListOfChars *ans) {
     if (self->array.count > idx) {
-        ans->count = self->array.items[idx].count;
+        ans->count = text_length(self->array.items[idx]);
         if (ans->capacity < ans->count) return false;
         memcpy(ans->chars, self->array.items[idx].chars, sizeof(ans->chars[0]) * ans->count);
     } else {
@@ -196,14 +205,14 @@ tc_chars_at_index_without_alloc(const TextCache *self, char_type idx, ListOfChar
 
 unsigned
 tc_num_codepoints(const TextCache *self, char_type idx) {
-    return self->array.count > idx ? self->array.items[idx].count : 0;
+    return self->array.count > idx ? text_length(self->array.items[idx]) : 0;
 }
 
 unsigned
 tc_chars_at_index_ansi(const TextCache *self, char_type idx, ANSIBuf *output) {
     unsigned count = 0;
     if (self->array.count > idx) {
-        count = self->array.items[idx].count;
+        count = text_length(self->array.items[idx]);
         // we ensure space for one extra byte for ANSI escape code trailer if multicell
         ensure_space_for(output, buf, output->buf[0], output->len + count + 1, capacity, 2048, false);
         memcpy(output->buf + output->len, self->array.items[idx].chars, sizeof(output->buf[0]) * count);
@@ -216,9 +225,10 @@ static char_type
 copy_and_insert(TextCache *self, const Chars key, VGGlyph *glyph) {
     if (self->array.count > MAX_CHAR_TYPE_VALUE) fatal("Too many items in TextCache");
     ensure_space_for(&(self->array), items, Chars, self->array.count + 1, capacity, 256, false);
-    char_type *copy = Chars_get(&self->arena, key.count * sizeof(key.chars[0]));
+    const size_t bytes = entry_length(key) * sizeof(key.chars[0]);
+    char_type *copy = Chars_get(&self->arena, bytes);
     if (!copy) fatal("Out of memory");
-    memcpy(copy, key.chars, key.count * sizeof(key.chars[0]));
+    memcpy(copy, key.chars, bytes);
     char_type ans = self->array.count;
     Chars *k = self->array.items + self->array.count++;
     k->count = key.count;
@@ -270,6 +280,28 @@ tc_get_or_insert_chars_with_glyph(TextCache *self, const ListOfChars *chars, VGG
     const char_type ans = get_or_insert(self, (Chars){.count = chars->count, .chars = chars->chars}, glyph, &added);
     if (added) self->adds_since_last_gc++;
     return ans;
+}
+
+char_type
+tc_get_or_insert_placeholder(TextCache *self, ListOfChars *chars, uint32_t packed_row_and_id, uint32_t column) {
+    ensure_space_for_chars(chars, chars->count + 2);
+    chars->chars[chars->count] = packed_row_and_id;
+    chars->chars[chars->count + 1] = column;
+    bool added;
+    const char_type ans = get_or_insert(self, (Chars){.count = chars->count | PLACEHOLDER_ENTRY, .chars = chars->chars}, NULL, &added);
+    if (added) self->adds_since_last_gc++;
+    return ans;
+}
+
+bool
+tc_placeholder_at_index(const TextCache *self, char_type idx, uint32_t *packed_row_and_id, uint32_t *column) {
+    if (idx >= self->array.count) return false;
+    const Chars k = self->array.items[idx];
+    if (!(k.count & PLACEHOLDER_ENTRY)) return false;
+    const size_t n = text_length(k);
+    *packed_row_and_id = k.chars[n];
+    *column = k.chars[n + 1];
+    return true;
 }
 
 void

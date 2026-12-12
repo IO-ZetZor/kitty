@@ -377,6 +377,10 @@ Detailed list of changes
   briefly when a synchronized update starts just after a virtual placement is
   created (:iss:`11003`)
 
+- Keep images anchored to terminal output on resize and preserve the blank
+  columns used for side-by-side text. Unicode placeholders survive reflow and
+  relative placements stay with their parents (:iss:`9285`)
+
 - Fix the strips at the ends of the tab bar next to its empty part being drawn
   in the terminal background color instead of :opt:`tab_bar_background`, and
   with a different tint when there is a background image

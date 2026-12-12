@@ -1329,6 +1329,21 @@ also clear all images. This is so that the clear command works.
 The other commands to erase text must have no effect on graphics.
 The dedicated delete graphics commands must be used for those.
 
+When resizing the main screen, the upper-left cell of a placement follows text
+reflow. A placement in unused padding keeps its displacement from the line
+boundary it was placed beside. On the alternate screen, placements keep their
+grid positions. Parts of a placement outside the resized viewport are clipped
+and can reappear when the terminal grows. A placement that loses its entire
+rectangle to scrollback eviction is removed along with its relative placements.
+When a placement is partly evicted, its surviving portion remains in scrollback.
+
+Relative placements use their parent's resolved position, including when the
+parent is clipped. Unicode placeholder cells keep their tile coordinates when
+reflow splits or joins their rows. A virtual parent uses the minimum column and
+minimum row of its matching retained cells, including in scrollback. Spatial
+deletion uses the resolved positions. For ``d=a`` and ``d=A``, a placement is
+visible if its rectangle intersects the active live grid.
+
 When scrolling the screen (such as when using index cursor movement commands,
 or scrolling through the history buffer), images must be scrolled along with
 text. When page margins are defined and the index commands are used, only

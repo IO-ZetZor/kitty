@@ -83,33 +83,36 @@ init_tabstops(bool *tabstops, index_type count) {
     for (unsigned int t = 0; t < count; t++) { tabstops[t] = t % 8 == 0 ? true : false; }
 }
 
+static void
+free_overlay_buffers(OverlayLine *line) {
+    PyMem_Free(line->cpu_cells);
+    PyMem_Free(line->render_cells);
+    PyMem_Free(line->original_line.cpu_cells);
+    PyMem_Free(line->original_line.render_cells);
+}
+
 static bool
-init_overlay_line(Screen *self, index_type columns, bool keep_active) {
-    PyMem_Free(self->overlay_line.cpu_cells);
-    PyMem_Free(self->overlay_line.render_cells);
-    PyMem_Free(self->overlay_line.original_line.cpu_cells);
-    PyMem_Free(self->overlay_line.original_line.render_cells);
-    self->overlay_line.cpu_cells = PyMem_Calloc(columns, sizeof(CPUCell));
-    self->overlay_line.render_cells = PyMem_Calloc(columns, sizeof(RenderCell));
-    self->overlay_line.original_line.cpu_cells = PyMem_Calloc(columns, sizeof(CPUCell));
-    self->overlay_line.original_line.render_cells = PyMem_Calloc(columns, sizeof(RenderCell));
-    if (!self->overlay_line.cpu_cells || !self->overlay_line.render_cells || !self->overlay_line.original_line.cpu_cells ||
-        !self->overlay_line.original_line.render_cells) {
+init_overlay_line(OverlayLine *line, index_type columns, bool keep_active) {
+    line->cpu_cells = PyMem_Calloc(columns, sizeof(CPUCell));
+    line->render_cells = PyMem_Calloc(columns, sizeof(RenderCell));
+    line->original_line.cpu_cells = PyMem_Calloc(columns, sizeof(CPUCell));
+    line->original_line.render_cells = PyMem_Calloc(columns, sizeof(RenderCell));
+    if (!line->cpu_cells || !line->render_cells || !line->original_line.cpu_cells || !line->original_line.render_cells) {
         PyErr_NoMemory();
         return false;
     }
     if (!keep_active) {
-        self->overlay_line.is_active = false;
-        self->overlay_line.xnum = 0;
-        self->overlay_line.preedit_cursor = -1;
+        line->is_active = false;
+        line->xnum = 0;
+        line->preedit_cursor = -1;
     }
-    self->overlay_line.is_dirty = true;
-    self->overlay_line.ynum = 0;
-    self->overlay_line.xstart = 0;
-    self->overlay_line.cursor_x = 0;
-    self->overlay_line.last_ime_pos.x = 0;
-    self->overlay_line.last_ime_pos.y = 0;
-    self->overlay_line.last_ime_cursor.valid = false;
+    line->is_dirty = true;
+    line->ynum = 0;
+    line->xstart = 0;
+    line->cursor_x = 0;
+    line->last_ime_pos.x = 0;
+    line->last_ime_pos.y = 0;
+    line->last_ime_cursor.valid = false;
 
     return true;
 }
@@ -204,7 +207,7 @@ new_screen_object(PyTypeObject *type, PyObject *args, PyObject UNUSED *kwds) {
         init_tabstops(self->alt_tabstops, self->columns);
         self->key_encoding_flags = self->main_key_encoding_flags;
         init_reported_input_events(&self->reported_input);
-        if (!init_overlay_line(self, self->columns, false)) {
+        if (!init_overlay_line(&self->overlay_line, self->columns, false)) {
             Py_CLEAR(self);
             return NULL;
         }
@@ -280,7 +283,8 @@ do_screen_reset(Screen *self, bool is_hard_reset) {
         self->scroll_changed = true;
         clear_hyperlink_pool(self->hyperlink_pool);
         glyph_registry_clear_all(tc_glyph_registry(self->text_cache));
-        grman_clear(self->main_grman, false, self->cell_size); // dont delete images in scrollback
+        grman_clear(self->main_grman, false, self->cell_size);
+        grman_trim_history(self->main_grman, 0, self->cell_size);
         grman_clear(self->alt_grman, true, self->cell_size);
     }
     self->modes = empty_modes;
@@ -353,6 +357,7 @@ typedef struct CursorTrack {
         index_type x, y;
     } temp;
     bool pending_wrap;
+    bool preserve_blank_line;
 } CursorTrack;
 
 // A line only becomes empty by an erase, a shift or a scroll, which is when prepare looks for a buffer left without a record
@@ -421,13 +426,19 @@ rewrap(
     CursorTrack *cursor,
     CursorTrack *main_saved_cursor,
     CursorTrack *alt_saved_cursor,
-    bool main_is_active) {
+    bool main_is_active,
+    TrackImagePosition *image_positions,
+    size_t num_image_positions) {
     TrackCursor cursors[3];
     cursors[2].is_sentinel = true;
     // alt first as resizing main consumes the history buffer, so it must be
     // the last step that can fail
-    cursors[0] = (TrackCursor){.x = alt_saved_cursor->before.x, .y = alt_saved_cursor->before.y};
-    if (!main_is_active) cursors[1] = (TrackCursor){.x = cursor->before.x, .y = cursor->before.y};
+    cursors[0] = (TrackCursor){
+        .x = alt_saved_cursor->before.x, .y = alt_saved_cursor->before.y, .preserve_blank_line = alt_saved_cursor->preserve_blank_line,
+    };
+    if (!main_is_active) cursors[1] = (TrackCursor){
+        .x = cursor->before.x, .y = cursor->before.y, .preserve_blank_line = cursor->preserve_blank_line,
+    };
     else cursors[1].is_sentinel = true;
     ResizeResult ar = resize_screen_buffer_without_rewrap(screen->alt_linebuf, lines, columns, cursors);
     if (!ar.ok) {
@@ -444,8 +455,12 @@ rewrap(
         cursor->pending_wrap = cursors[1].pending_wrap;
     }
 
-    cursors[0] = (TrackCursor){.x = main_saved_cursor->before.x, .y = main_saved_cursor->before.y};
-    if (main_is_active) cursors[1] = (TrackCursor){.x = cursor->before.x, .y = cursor->before.y};
+    cursors[0] = (TrackCursor){
+        .x = main_saved_cursor->before.x, .y = main_saved_cursor->before.y, .preserve_blank_line = main_saved_cursor->preserve_blank_line,
+    };
+    if (main_is_active) cursors[1] = (TrackCursor){
+        .x = cursor->before.x, .y = cursor->before.y, .preserve_blank_line = cursor->preserve_blank_line,
+    };
     else cursors[1].is_sentinel = true;
     ResizeResult mr = resize_screen_buffers(
         screen->main_linebuf,
@@ -454,7 +469,9 @@ rewrap(
         lines,
         columns,
         &screen->as_ansi_buf,
-        cursors);
+        cursors,
+        image_positions,
+        num_image_positions);
     if (!mr.ok) {
         Py_DecRef((PyObject *)ar.lb);
         PyErr_NoMemory();
@@ -619,12 +636,12 @@ last_visited_prompt_viewport(const Screen *self, index_type *y, unsigned int *sc
 
 #define INDEX_GRAPHICS(amtv, histv)                                                          \
     {                                                                                        \
-        if (UNLIKELY(grman_has_any_images(self->grman))) {                                   \
-            bool is_main = self->linebuf == self->main_linebuf;                              \
+        const bool is_main = self->linebuf == self->main_linebuf;                            \
+        if (UNLIKELY(grman_has_any_images(self->grman)) && (!self->resizing_graphics || is_main)) { \
             static ScrollData s;                                                             \
             s.amt = amtv;                                                                    \
             s.scroll_history = histv;                                                        \
-            s.limit = is_main ? -self->historybuf->ynum : 0;                                 \
+            s.limit = self->resizing_graphics ? INT32_MIN : is_main ? -(int32_t)MIN(self->historybuf->count, INT32_MAX) : 0; \
             s.has_margins = self->margin_top != 0 || self->margin_bottom != self->lines - 1; \
             s.margin_top = top;                                                              \
             s.margin_bottom = bottom;                                                        \
@@ -1342,7 +1359,7 @@ ssr_move_images(Screen *self, SmoothScrollRegion *r, bool forward, bool via_hist
         // When the scrollback is the overflow buffer images in its last line are drawn with the region
         .before_limit = via_history ? (int32_t)r->top - 1 : (int32_t)before_edge - (int32_t)r->capacity,
         .after_limit = (int32_t)(after_edge + r->capacity),
-        .history_limit = -(int32_t)self->historybuf->ynum,
+        .history_limit = -(int32_t)MIN(self->historybuf->count, INT32_MAX),
         .uses_history = via_history,
     };
     grman_smooth_scroll_images(self->grman, &d, self->cell_size);
@@ -1525,10 +1542,14 @@ ssr_shift_by_one_column(Screen *self, SmoothScrollRegion *r, bool left) {
     self->is_dirty = true;
 }
 
+static void screen_refresh_virtual_origins(Screen *);
+
 static void
 ssr_release_images(Screen *self, SmoothScrollRegion *r, bool clip_before) {
-    if (UNLIKELY(grman_has_any_images(self->grman)))
+    if (UNLIKELY(grman_has_any_images(self->grman))) {
+        screen_refresh_virtual_origins(self);
         grman_smooth_scroll_release_images(self->grman, r->id, r->left, r->top, r->right, r->bottom, r->horizontal, clip_before, self->cell_size);
+    }
 }
 
 static void
@@ -1541,9 +1562,9 @@ static void
 ssr_discard_overflow(Screen *self, SmoothScrollRegion *r) {
     // The rows (columns) in the rectangle no longer adjoin the rows (columns)
     // in the overflow buffers, so discard them and render the rectangle unshifted
+    ssr_release_images(self, r, !ssr_uses_history(self, r));
     ssr_clear_overflow(r, true);
     ssr_clear_overflow(r, false);
-    ssr_release_images(self, r, !ssr_uses_history(self, r));
     if (r->offset) {
         r->offset = 0;
         self->smooth_scroll.offsets_changed = true;
@@ -2250,38 +2271,25 @@ nuke_incomplete_single_line_multicell_chars_in_range(Screen *self, index_type st
 }
 
 
-static index_type
-prevent_current_prompt_from_rewrapping(Screen *self, LineBuf *prompt_copy, index_type *num_of_prompt_lines_above_cursor) {
-    index_type num_of_prompt_lines = 0;
-    *num_of_prompt_lines_above_cursor = 0;
-    if (!self->prompt_settings.redraws_prompts_at_all) return num_of_prompt_lines;
-    int y = self->cursor->y;
-    while (y >= 0) {
-        linebuf_init_line(self->main_linebuf, y);
-        Line *line = self->linebuf->line;
-        switch (line->attrs.prompt_kind) {
+static int
+find_current_prompt(const Screen *self) {
+    if (!self->prompt_settings.redraws_prompts_at_all) return -1;
+    for (int y = (int)self->cursor->y; y >= 0; y--) {
+        switch (self->main_linebuf->line_attrs[y].prompt_kind) {
             case UNKNOWN_PROMPT_KIND: break;
             case PROMPT_START:
-            case SECONDARY_PROMPT: goto found; break;
-            case OUTPUT_START: return num_of_prompt_lines;
+            case SECONDARY_PROMPT: return y;
+            case OUTPUT_START: return -1;
         }
-        y--;
     }
-found:
-    if (y < 0) return num_of_prompt_lines;
-    // we have identified a prompt at which the cursor is present, the shell
-    // will redraw this prompt. However when doing so it gets confused if the
-    // cursor vertical position relative to the first prompt line changes. This
-    // can easily be seen for instance in zsh when a right side prompt is used
-    // so when resizing, simply blank all lines after the current
-    // prompt and trust the shell to redraw them.
-    LineBuf *orig = self->linebuf;
-    self->linebuf = self->main_linebuf;
-    // technically only need to nuke partial multichar cells but since we dont
-    // know what the shell will do in terms of clearing, best to be safe and
-    // nuke all
+    return -1;
+}
+
+static index_type
+prevent_current_prompt_from_rewrapping(Screen *self, int y, LineBuf *prompt_copy, index_type *num_of_prompt_lines_above_cursor) {
+    index_type num_of_prompt_lines = 0;
+    // Keep the cursor's row within the prompt until the shell redraws it.
     nuke_multiline_char_intersecting_with(self, 0, self->columns, y, self->main_linebuf->ynum, true);
-    self->linebuf = orig;
     for (; y < (int)self->main_linebuf->ynum; y++) {
         linebuf_init_line(self->main_linebuf, y);
         linebuf_copy_line_to(prompt_copy, self->main_linebuf->line, num_of_prompt_lines++);
@@ -2303,33 +2311,9 @@ linebuf_is_line_continued(LineBuf *linebuf, index_type y) {
 }
 
 static bool
-preserve_blank_output_start_line(Cursor *cursor, LineBuf *linebuf) {
-    if (cursor->x == 0 && cursor->y < linebuf->ynum && !linebuf_is_line_continued(linebuf, cursor->y)) {
-        linebuf_init_line(linebuf, cursor->y);
-        if (!cell_has_text(linebuf->line->cpu_cells)) {
-            // we have a blank output start line, we need it to be preserved by
-            // reflow, so insert a dummy char
-            cell_set_char(linebuf->line->cpu_cells + cursor->x++, '<');
-            return true;
-        }
-    }
-    return false;
-}
-
-static void
-remove_blank_output_line_reservation_marker(Cursor *cursor, LineBuf *linebuf) {
-    // The cursor was moved past the marker, so the marker is just before it.
-    // It is not necessarily at the start of the line, as rewrap places it
-    // after the lower rows of multiline chars from the lines above.
-    if (cursor->y < linebuf->ynum) {
-        CPUCell *cells = linebuf_cpu_cells_for_line(linebuf, cursor->y);
-#define is_marker(x) (!cells[x].is_multicell && cell_is_char(cells + (x), '<'))
-        index_type x = cursor->x ? MIN(cursor->x, linebuf->xnum) - 1 : 0;
-        if (!is_marker(x)) x = 0;
-        if (is_marker(x)) cell_set_char(cells + x, 0);
-#undef is_marker
-        cursor->x = x;
-    }
+should_preserve_blank_output_start_line(const Cursor *cursor, LineBuf *linebuf) {
+    return cursor->x == 0 && cursor->y < linebuf->ynum && !linebuf_is_line_continued(linebuf, cursor->y) &&
+           !cell_has_text(linebuf_cpu_cells_for_line(linebuf, cursor->y));
 }
 
 static void
@@ -2342,28 +2326,74 @@ keep_pending_wrap(Cursor *c, const CursorTrack *t, LineBuf *lb) {
     if (cell_has_text(last) || last->is_multicell) c->x = lb->xnum;
 }
 
+typedef enum { REMEMBER_PLACEHOLDER_TILES, COMPACT_PLACEHOLDER_TILES, REFRESH_VIRTUAL_ORIGINS } PlaceholderScan;
+static void screen_scan_placeholders(Screen *, PlaceholderScan);
+
+static void
+free_resize_tabstops(bool **tabstops) {
+    PyMem_Free(*tabstops);
+}
+
 static bool
 screen_resize(Screen *self, unsigned int lines, unsigned int columns) {
-    screen_pause_rendering(self, false, 0);
-    screen_smooth_scroll_remove_all(self);
-    bidi_layout_moved(self);
     lines = MAX(1u, lines);
     columns = MAX(1u, columns);
+    screen_pause_rendering(self, false, 0);
+    screen_smooth_scroll_remove_all(self);
+    if (lines == self->lines && columns == self->columns) return true;
+    bidi_layout_moved(self);
+
+    bool *new_tabstops __attribute__((cleanup(free_resize_tabstops))) = PyMem_Calloc(columns, 2 * sizeof(bool));
+    if (!new_tabstops) {
+        PyErr_NoMemory();
+        return false;
+    }
+    OverlayLine overlay __attribute__((cleanup(free_overlay_buffers))) = self->overlay_line;
+    if (!init_overlay_line(&overlay, columns, true)) return false;
+
+    RAII_ALLOC(TrackImagePosition, image_positions, NULL);
+    size_t num_image_positions = 0;
+    if (!grman_collect_image_positions(self->main_grman, &image_positions, &num_image_positions)) return false;
+    prepare_image_positions_for_rewrap(self->main_linebuf, self->historybuf, image_positions, num_image_positions);
+    if (self->uses_image_placeholders) screen_scan_placeholders(self, REMEMBER_PLACEHOLDER_TILES);
 
     bool is_main = self->linebuf == self->main_linebuf;
-    index_type num_content_lines_before, num_content_lines_after;
-    bool main_has_blank_line = false, alt_has_blank_line = false;
-    if (is_main) {
-        main_has_blank_line = preserve_blank_output_start_line(self->cursor, self->linebuf);
-        if (self->alt_savepoint.is_valid) alt_has_blank_line = preserve_blank_output_start_line(&self->alt_savepoint.cursor, self->alt_linebuf);
-    } else {
-        if (self->main_savepoint.is_valid) main_has_blank_line = preserve_blank_output_start_line(&self->main_savepoint.cursor, self->main_linebuf);
-        alt_has_blank_line = preserve_blank_output_start_line(self->cursor, self->linebuf);
+    const unsigned old_lines = self->lines;
+    const int first_prompt = is_main ? find_current_prompt(self) : -1;
+    RAII_PyObject(prompt_copy, NULL);
+    LineBuf *original_main = NULL;
+    if (first_prompt >= 0) {
+        prompt_copy = (PyObject *)alloc_linebuf(old_lines - first_prompt, self->columns, self->text_cache);
+        if (!prompt_copy) return false;
+        // Reflow blanks the shell's prompt, so keep a copy to restore on failure.
+        LineBuf *main_copy = alloc_linebuf(old_lines, self->columns, self->text_cache);
+        if (!main_copy) return false;
+        main_copy->bidi_stamped = self->main_linebuf->bidi_stamped;
+        Line line = {.text_cache = self->text_cache};
+        for (index_type y = 0; y < old_lines; y++) {
+            linebuf_init_line_at(self->main_linebuf, y, &line);
+            linebuf_copy_line_to(main_copy, &line, y);
+        }
+        original_main = self->main_linebuf;
+        self->linebuf = self->main_linebuf = main_copy;
     }
+
+    index_type num_content_lines_before, num_content_lines_after;
     unsigned int lines_after_cursor_before_resize = self->lines - self->cursor->y;
-    CursorTrack cursor = {.before = {self->cursor->x, self->cursor->y}};
-    CursorTrack main_saved_cursor = {.before = {self->main_savepoint.cursor.x, self->main_savepoint.cursor.y}};
-    CursorTrack alt_saved_cursor = {.before = {self->alt_savepoint.cursor.x, self->alt_savepoint.cursor.y}};
+    CursorTrack cursor = {
+        .before = {self->cursor->x, self->cursor->y},
+        .preserve_blank_line = should_preserve_blank_output_start_line(self->cursor, self->linebuf),
+    };
+    CursorTrack main_saved_cursor = {
+        .before = {self->main_savepoint.cursor.x, self->main_savepoint.cursor.y},
+        .preserve_blank_line = !is_main && self->main_savepoint.is_valid &&
+            should_preserve_blank_output_start_line(&self->main_savepoint.cursor, self->main_linebuf),
+    };
+    CursorTrack alt_saved_cursor = {
+        .before = {self->alt_savepoint.cursor.x, self->alt_savepoint.cursor.y},
+        .preserve_blank_line = is_main && self->alt_savepoint.is_valid &&
+            should_preserve_blank_output_start_line(&self->alt_savepoint.cursor, self->alt_linebuf),
+    };
 #define setup_cursor(which)                                                                                    \
     {                                                                                                          \
         which.after.x = which.temp.x;                                                                          \
@@ -2371,27 +2401,30 @@ screen_resize(Screen *self, unsigned int lines, unsigned int columns) {
         which.is_beyond_content = num_content_lines_before > 0 && self->cursor->y >= num_content_lines_before; \
         which.num_content_lines = num_content_lines_after;                                                     \
     }
-    // Resize overlay and blank lines
-    if (!init_overlay_line(self, columns, true)) return false;
-
     // Resize main linebuf
-    RAII_PyObject(prompt_copy, NULL);
     index_type num_of_prompt_lines = 0, num_of_prompt_lines_above_cursor = 0;
-    if (is_main) {
-        prompt_copy = (PyObject *)alloc_linebuf(self->lines, self->columns, self->text_cache);
-        num_of_prompt_lines = prevent_current_prompt_from_rewrapping(self, (LineBuf *)prompt_copy, &num_of_prompt_lines_above_cursor);
+    if (prompt_copy) {
+        num_of_prompt_lines = prevent_current_prompt_from_rewrapping(self, first_prompt, (LineBuf *)prompt_copy, &num_of_prompt_lines_above_cursor);
     }
-    if (!rewrap(self, lines, columns, &num_content_lines_before, &num_content_lines_after, &cursor, &main_saved_cursor, &alt_saved_cursor, is_main))
+    if (!rewrap(self, lines, columns, &num_content_lines_before, &num_content_lines_after, &cursor, &main_saved_cursor, &alt_saved_cursor,
+                is_main, image_positions, num_image_positions)) {
+        if (original_main) {
+            Py_DECREF(self->main_linebuf);
+            self->linebuf = self->main_linebuf = original_main;
+        }
         return false;
+    }
+    Py_XDECREF(original_main);
+    free_overlay_buffers(&self->overlay_line);
+    self->overlay_line = overlay;
+    overlay = (OverlayLine){0};
     setup_cursor(cursor);
     /* printf("old_cursor: (%u, %u) new_cursor: (%u, %u) beyond_content: %d\n", self->cursor->x, self->cursor->y, cursor.after.x, cursor.after.y,
      * cursor.is_beyond_content); */
     setup_cursor(main_saved_cursor);
-    grman_remove_all_cell_images(self->main_grman);
-    grman_resize(self->main_grman, self->lines, lines, self->columns, columns, num_content_lines_before, num_content_lines_after);
+    grman_resize(self->main_grman);
     setup_cursor(alt_saved_cursor);
-    grman_remove_all_cell_images(self->alt_grman);
-    grman_resize(self->alt_grman, self->lines, lines, self->columns, columns, num_content_lines_before, num_content_lines_after);
+    grman_resize(self->alt_grman);
 #undef setup_cursor
     /* printf("\nold_size: (%u, %u) new_size: (%u, %u)\n", self->columns, self->lines, columns, lines); */
     index_type old_columns_for_tabs = self->columns;
@@ -2401,11 +2434,6 @@ screen_resize(Screen *self, unsigned int lines, unsigned int columns) {
     self->margin_bottom = self->lines - 1;
 
     bool *old_tabstops = self->main_tabstops;
-    bool *new_tabstops = PyMem_Calloc(2 * self->columns, sizeof(bool));
-    if (new_tabstops == NULL) {
-        PyErr_NoMemory();
-        return false;
-    }
     bool *new_main = new_tabstops;
     bool *new_alt = new_tabstops + self->columns;
     init_tabstops(new_main, self->columns);
@@ -2417,6 +2445,7 @@ screen_resize(Screen *self, unsigned int lines, unsigned int columns) {
     }
     PyMem_Free(old_tabstops);
     self->main_tabstops = new_main;
+    new_tabstops = NULL;
     self->alt_tabstops = new_alt;
     self->tabstops = is_main ? self->main_tabstops : self->alt_tabstops;
     self->is_dirty = true;
@@ -2431,6 +2460,7 @@ screen_resize(Screen *self, unsigned int lines, unsigned int columns) {
 #undef S
     keep_pending_wrap(&self->main_savepoint.cursor, &main_saved_cursor, self->main_linebuf);
     keep_pending_wrap(&self->alt_savepoint.cursor, &alt_saved_cursor, self->alt_linebuf);
+    self->resizing_graphics = true;
     if (cursor.is_beyond_content) {
         self->cursor->y = cursor.num_content_lines;
         if (self->cursor->y >= self->lines) {
@@ -2457,15 +2487,15 @@ screen_resize(Screen *self, unsigned int lines, unsigned int columns) {
         }
     }
     clamp_scroll_position(self);
-    if (main_has_blank_line) remove_blank_output_line_reservation_marker(is_main ? self->cursor : &self->main_savepoint.cursor, self->main_linebuf);
-    if (alt_has_blank_line) remove_blank_output_line_reservation_marker(is_main ? &self->alt_savepoint.cursor : self->cursor, self->alt_linebuf);
     if (num_of_prompt_lines) {
         // Copy the old prompt lines without any reflow this prevents
         // flickering of prompt during resize. The flicker is caused by the
         // prompt being first cleared by kitty then sometime later redrawn by
         // the shell.
         LineBuf *src = (LineBuf *)prompt_copy;
-        for (index_type src_line = 0, y = num_of_prompt_lines_above_cursor <= self->cursor->y ? self->cursor->y - num_of_prompt_lines_above_cursor : 0;
+        const index_type first_dest = self->cursor->y - MIN(self->cursor->y, num_of_prompt_lines_above_cursor);
+        const index_type copied = MIN(num_of_prompt_lines, self->lines - first_dest);
+        for (index_type src_line = 0, y = first_dest;
 
              src_line < num_of_prompt_lines && y < self->lines;
 
@@ -2477,7 +2507,13 @@ screen_resize(Screen *self, unsigned int lines, unsigned int columns) {
             if (UNLIKELY(lb->bidi_stamped)) bidi_line_may_reorder_from_cells(self, lb, y);
             else if (UNLIKELY(line_has_bidi_bits(lb->line_attrs[y]))) bidi_buffer_stamped(self, lb);
         }
+        grman_restore_prompt_placements(
+            self->main_grman, image_positions, num_image_positions, old_lines - num_of_prompt_lines,
+            num_of_prompt_lines, first_dest, copied, self->cell_size);
     }
+    self->resizing_graphics = false;
+    grman_trim_history(self->main_grman, -(int64_t)self->historybuf->count, self->cell_size);
+    if (self->uses_image_placeholders) screen_scan_placeholders(self, COMPACT_PLACEHOLDER_TILES);
     // done last, as the prompt lines above can replace the row the cursor is on
     if (!cursor.is_beyond_content) keep_pending_wrap(self->cursor, &cursor, self->linebuf);
     return true;
@@ -2489,6 +2525,7 @@ screen_rescale_images(Screen *self) {
     grman_remove_all_cell_images(self->alt_grman);
     grman_rescale(self->main_grman, self->cell_size);
     grman_rescale(self->alt_grman, self->cell_size);
+    screen_refresh_virtual_origins(self);
 }
 
 
@@ -3823,6 +3860,7 @@ draw_text_loop_(Screen *self, const uint32_t *chars, size_t num_chars, text_loop
         }
         if (self->modes.mIRM) insert_characters(self, self->cursor->x, char_width, self->cursor->y, true);
         if (UNLIKELY(!s->image_placeholder_marked && ch == IMAGE_PLACEHOLDER_CHAR)) {
+            self->uses_image_placeholders = true;
             linebuf_set_line_has_image_placeholders(self->linebuf, self->cursor->y, true);
             s->image_placeholder_marked = true;
         }
@@ -4434,14 +4472,17 @@ screen_handle_dnd_command(Screen *self, const DnDCommand *cmd_, const uint8_t *p
 
 void
 screen_handle_graphics_command(Screen *self, const GraphicsCommand *cmd, const uint8_t *payload) {
+    if (cmd->action == 'd' && (!cmd->delete_action || strchr("acpqxy", cmd->delete_action | 0x20)))
+        screen_refresh_virtual_origins(self);
     unsigned int x = self->cursor->x, y = self->cursor->y;
-    const char *response = grman_handle_command(self->grman, cmd, payload, self->cursor, &self->is_dirty, self->cell_size);
+    const char *response = grman_handle_command(
+        self->grman, cmd, payload, self->cursor, &self->is_dirty, self->cell_size, self->columns, self->lines);
     if (response != NULL) write_escape_code_to_child(self, ESC_APC, response);
     if (x != self->cursor->x || y != self->cursor->y) {
         bool in_margins = cursor_within_margins(self);
         if (self->cursor->x >= self->columns) {
             self->cursor->x = 0;
-            self->cursor->y++;
+            if (self->cursor->y < UINT32_MAX) self->cursor->y++;
         }
         if (self->cursor->y > self->margin_bottom) scroll_past_image(self, self->cursor->y - self->margin_bottom);
         screen_ensure_bounds(self, false, in_margins);
@@ -5291,7 +5332,6 @@ screen_cursor_to_column(Screen *self, unsigned int column) {
     nuke_multiline_chars_torn_by_scroll(self, top, bottom, true, add_to_history);                                      \
     bidi_index_up_seams(self, top, bottom, add_to_history);                                                            \
     linebuf_index(self->linebuf, top, bottom);                                                                         \
-    INDEX_GRAPHICS(-1, add_to_history)                                                                                 \
     if (add_to_history) {                                                                                              \
         /* Only add to history when no top margin has been set */                                                      \
         linebuf_init_line(self->linebuf, bottom);                                                                      \
@@ -5305,6 +5345,7 @@ screen_cursor_to_column(Screen *self, unsigned int column) {
             }                                                                                                          \
         }                                                                                                              \
     }                                                                                                                  \
+    INDEX_GRAPHICS(-1, add_to_history)                                                                                 \
     last_visited_prompt_index(self, top, bottom, true, add_to_history);                                                \
     clear_scrolled_in_line(self, bottom);                                                                              \
     self->is_dirty = true;                                                                                             \
@@ -5747,6 +5788,7 @@ dirty_scroll(Screen *self) {
 static void
 screen_clear_scrollback(Screen *self) {
     historybuf_clear(self->historybuf);
+    grman_trim_history(self->main_grman, 0, self->cell_size);
     bidi_layout_moved(self);
     for (unsigned i = 0; i < self->smooth_scroll.count; i++) self->smooth_scroll.regions[i].pushed_to_history = 0;
     reset_pixel_scroll(self, 0);
@@ -5843,6 +5885,7 @@ screen_erase_in_display(Screen *self, unsigned int how, bool private) {
                 self->extra_cursors.count = 0;
                 self->extra_cursors.dirty = true;
             }
+            if (how == 2) screen_refresh_virtual_origins(self);
             grman_clear(self->grman, how == 3, self->cell_size);
             a = 0;
             b = self->lines;
@@ -6810,6 +6853,7 @@ screen_pause_rendering(Screen *self, bool pause, int for_in_ms) {
         return true;
     }
     if (self->paused_rendering.expires_at) return false;
+    screen_refresh_virtual_origins(self);
     // The cell images of unicode placeholders are only created when rendering,
     // and graphics commands can remove them without a render since, for
     // example, adding a virtual placement removes all of them. Create them
@@ -7010,6 +7054,7 @@ render_line_for_virtual_y(Screen *self, int y, Line *line, index_type *lnum, boo
 
 static void
 screen_reset_dirty(Screen *self) {
+    if (self->is_dirty) screen_refresh_virtual_origins(self);
     self->is_dirty = false;
 }
 
@@ -7018,16 +7063,113 @@ screen_has_marker(Screen *self) {
     return self->marker != NULL;
 }
 
-static uint32_t
-diacritic_to_rowcolumn(char_type c) {
-    return diacritic_to_num(c);
+typedef struct {
+    uint32_t image_id, placement_id, row, column;
+    bool present;
+} PlaceholderTile;
+
+static PlaceholderTile
+decode_placeholder(const Line *line, const CPUCell *cell, PlaceholderTile previous, ListOfChars *chars, bool use_saved_tile) {
+    if (cell_first_char(cell, line->text_cache) != IMAGE_PLACEHOLDER_CHAR) return (PlaceholderTile){0};
+    const CellStyle *style = style_table_get(tc_style_table(line->text_cache), cell->style_idx);
+    PlaceholderTile tile = {
+        .image_id = (style->fg >> 8) & 0xffffff,
+        .placement_id = (style->decoration_fg >> 8) & 0xffffff,
+        .present = true,
+    };
+    uint32_t packed;
+    if (use_saved_tile && cell->ch_is_idx && tc_placeholder_at_index(line->text_cache, cell->ch_or_idx, &packed, &tile.column)) {
+        tile.row = packed >> 8;
+        tile.image_id |= (packed & 0xff) << 24;
+        return tile;
+    }
+    text_in_cell(cell, line->text_cache, chars);
+    uint32_t row = chars->count > 1 ? diacritic_to_num(chars->chars[1]) : 0;
+    uint32_t column = chars->count > 2 ? diacritic_to_num(chars->chars[2]) : 0;
+    uint32_t high = chars->count > 3 ? diacritic_to_num(chars->chars[3]) : 0;
+    if (previous.present && tile.image_id == (previous.image_id & 0xffffff) && tile.placement_id == previous.placement_id &&
+        (!row || row == previous.row + 1) && (!column || column == previous.column + 2) &&
+        (!high || high == (previous.image_id >> 24) + 1)) {
+        tile.row = previous.row;
+        tile.column = previous.column + 1;
+        tile.image_id = previous.image_id;
+    } else {
+        tile.row = row ? row - 1 : 0;
+        tile.column = column ? column - 1 : 0;
+        if (high) tile.image_id |= (high - 1) << 24;
+    }
+    return tile;
 }
 
-static uint32_t
-color_to_id(color_type c) {
-    // Just take 24 most significant bits of the color. This works both for
-    // 24-bit and 8-bit colors.
-    return (c >> 8) & 0xffffff;
+static void
+screen_scan_placeholder_line(Screen *self, Line *line, int32_t row, index_type column, uint32_t region,
+                             PlaceholderScan scan, ListOfChars *chars) {
+    PlaceholderTile tile = {0};
+    for (index_type x = 0; x < line->xnum; x++) {
+        CPUCell *cell = line->cpu_cells + x;
+        const PlaceholderTile previous = tile;
+        tile = decode_placeholder(line, cell, previous, chars, true);
+        if (!tile.present) continue;
+        if (scan == REFRESH_VIRTUAL_ORIGINS) {
+            grman_note_placeholder(self->grman, row, column + x, tile.image_id, tile.placement_id, tile.column, tile.row, region, self->cell_size);
+            continue;
+        }
+        uint32_t packed, column;
+        const bool saved = cell->ch_is_idx && tc_placeholder_at_index(line->text_cache, cell->ch_or_idx, &packed, &column);
+        if (scan == REMEMBER_PLACEHOLDER_TILES && !saved) {
+            cell->ch_or_idx = tc_get_or_insert_placeholder(line->text_cache, chars, (tile.row << 8) | (tile.image_id >> 24), tile.column);
+            cell->ch_is_idx = true;
+        } else if (scan == COMPACT_PLACEHOLDER_TILES && saved) {
+            // Drop the stored tile when left-neighbor inference gives the same one.
+            const PlaceholderTile inferred = decode_placeholder(line, cell, previous, chars, false);
+            if (inferred.row == tile.row && inferred.column == tile.column && inferred.image_id == tile.image_id)
+                cell_set_chars(cell, line->text_cache, chars);
+        }
+    }
+}
+
+static uint32_t ssr_history_region_for_row(const Screen *, int32_t row);
+
+static void
+screen_scan_placeholders(Screen *self, PlaceholderScan scan) {
+    LineBuf *lb = scan == REFRESH_VIRTUAL_ORIGINS ? self->linebuf : self->main_linebuf;
+    Line line = {.text_cache = self->text_cache, .xnum = lb->xnum};
+    RAII_ListOfChars(chars);
+    if (lb == self->main_linebuf) {
+        for (index_type y = 0; y < self->historybuf->count; y++) {
+            if (!historybuf_attrs(self->historybuf, y)->has_image_placeholders) continue;
+            historybuf_init_line(self->historybuf, y, &line);
+            const uint32_t region = scan == REFRESH_VIRTUAL_ORIGINS && y == 0 ? ssr_history_region_for_row(self, -1) : 0;
+            screen_scan_placeholder_line(self, &line, -(int64_t)y - 1, 0, region, scan, &chars);
+        }
+    }
+    for (index_type y = 0; y < lb->ynum; y++) {
+        if (!lb->line_attrs[y].has_image_placeholders) continue;
+        linebuf_init_line_at(lb, y, &line);
+        screen_scan_placeholder_line(self, &line, y, 0, 0, scan, &chars);
+    }
+    if (scan == REFRESH_VIRTUAL_ORIGINS) {
+        for (unsigned i = 0; i < self->smooth_scroll.count; i++) {
+            const SmoothScrollRegion *r = self->smooth_scroll.regions + i;
+            if (r->horizontal || !r->overflow) continue;
+            for (unsigned edge = 0; edge < 2; edge++) {
+                const bool before = edge == 0;
+                if (before && ssr_uses_history(self, r)) continue;
+                for (index_type y = 0; y < (before ? r->num_before : r->num_after); y++) {
+                    const index_type slot = ssr_slot(r, before, y);
+                    if (!r->overflow->line_attrs[slot].has_image_placeholders) continue;
+                    linebuf_init_line_at(r->overflow, slot, &line);
+                    const int32_t row = before ? (int32_t)r->top - 1 - (int32_t)y : (int32_t)(r->bottom + y);
+                    screen_scan_placeholder_line(self, &line, row, r->left, r->id, scan, &chars);
+                }
+            }
+        }
+    }
+}
+
+static void
+screen_refresh_virtual_origins(Screen *self) {
+    if (grman_reset_virtual_origins(self->grman)) screen_scan_placeholders(self, REFRESH_VIRTUAL_ORIGINS);
 }
 
 static bool
@@ -7162,79 +7304,22 @@ render_line_graphics(Screen *self, Line *line, int32_t row, index_type x, uint32
     }
     // The placeholders might be erased. We will update the attribute.
     line->attrs.has_image_placeholders = false;
-    index_type i;
-    uint32_t run_length = 0;
-    uint32_t prev_img_id_lower24bits = 0;
-    uint32_t prev_placement_id = 0;
-    // Note that the following values are 1-based, zero means unknown or incorrect.
-    uint32_t prev_img_id_higher8bits = 0;
-    uint32_t prev_img_row = 0;
-    uint32_t prev_img_col = 0;
-    for (i = 0; i < line->xnum; i++) {
-        CPUCell *cpu_cell = line->cpu_cells + i;
-        uint32_t cur_img_id_lower24bits = 0;
-        uint32_t cur_placement_id = 0;
-        uint32_t cur_img_id_higher8bits = 0;
-        uint32_t cur_img_row = 0;
-        uint32_t cur_img_col = 0;
-        if (cell_first_char(cpu_cell, self->text_cache) == IMAGE_PLACEHOLDER_CHAR) {
-            line->attrs.has_image_placeholders = true;
-            // The lower 24 bits of the image id are encoded in the foreground
-            // color, and the placement id is (optionally) in the underline color.
-            const CellStyle *st = style_table_get(self->style_table, cpu_cell->style_idx);
-            cur_img_id_lower24bits = color_to_id(st->fg);
-            cur_placement_id = color_to_id(st->decoration_fg);
-            text_in_cell(cpu_cell, self->text_cache, self->lc);
-            // If the char has diacritics, use them as row and column indices.
-            if (self->lc->count > 1 && self->lc->chars[1]) cur_img_row = diacritic_to_rowcolumn(self->lc->chars[1]);
-            if (self->lc->count > 2 && self->lc->chars[2]) cur_img_col = diacritic_to_rowcolumn(self->lc->chars[2]);
-            // The third diacritic is used to encode the higher 8 bits of the
-            // image id (optional).
-            if (self->lc->count > 3 && self->lc->chars[3]) cur_img_id_higher8bits = diacritic_to_rowcolumn(self->lc->chars[3]);
+    PlaceholderTile first = {0}, tile = {0};
+    uint32_t count = 0;
+    for (index_type i = 0; i < line->xnum; i++) {
+        tile = decode_placeholder(line, line->cpu_cells + i, tile, self->lc, true);
+        line->attrs.has_image_placeholders |= tile.present;
+        if (count && tile.present && tile.image_id == first.image_id && tile.placement_id == first.placement_id &&
+            tile.row == first.row && tile.column == first.column + count &&
+            !(UNLIKELY(self->smooth_scroll.count) && !overflow_region && ssr_is_column_edge(self, row, i))) {
+            count++;
+            continue;
         }
-        // The current run is continued if the lower 24 bits of the image id and
-        // the placement id are the same as in the previous cell and everything
-        // else is unknown or compatible with the previous cell.
-        const bool continues_run = run_length > 0 && cur_img_id_lower24bits == prev_img_id_lower24bits && cur_placement_id == prev_placement_id &&
-                                   (!cur_img_row || cur_img_row == prev_img_row) && (!cur_img_col || cur_img_col == prev_img_col + 1) &&
-                                   (!cur_img_id_higher8bits || cur_img_id_higher8bits == prev_img_id_higher8bits);
-        if (continues_run) {
-            // If some values are unknown, infer them from the previous cell.
-            cur_img_row = MAX(prev_img_row, 1u);
-            cur_img_col = prev_img_col + 1;
-            cur_img_id_higher8bits = MAX(prev_img_id_higher8bits, 1u);
-        }
-        // Runs are split at the edges of smooth scroll regions, so that the
-        // parts of the image on either side move with their cells
-        if (continues_run && !(UNLIKELY(self->smooth_scroll.count) && !overflow_region && ssr_is_column_edge(self, row, i))) {
-            // This cell continues the current run.
-            run_length++;
-        } else {
-            // This cell breaks the current run. Render the current run if it
-            // has a non-zero length.
-            if (run_length > 0) {
-                uint32_t img_id = prev_img_id_lower24bits | (prev_img_id_higher8bits - 1) << 24;
-                put_cell_image(self, row, x + i - run_length, img_id, prev_placement_id, prev_img_col - run_length, prev_img_row - 1, run_length, region);
-            }
-            // Start a new run.
-            if (cell_first_char(cpu_cell, self->text_cache) == IMAGE_PLACEHOLDER_CHAR) {
-                run_length = 1;
-                if (!cur_img_col) cur_img_col = 1;
-                if (!cur_img_row) cur_img_row = 1;
-                if (!cur_img_id_higher8bits) cur_img_id_higher8bits = 1;
-            }
-        }
-        prev_img_id_lower24bits = cur_img_id_lower24bits;
-        prev_img_id_higher8bits = cur_img_id_higher8bits;
-        prev_placement_id = cur_placement_id;
-        prev_img_row = cur_img_row;
-        prev_img_col = cur_img_col;
+        if (count) put_cell_image(self, row, x + i - count, first.image_id, first.placement_id, first.column, first.row, count, region);
+        first = tile;
+        count = tile.present;
     }
-    if (run_length > 0) {
-        // Render the last run.
-        uint32_t img_id = prev_img_id_lower24bits | (prev_img_id_higher8bits - 1) << 24;
-        put_cell_image(self, row, x + i - run_length, img_id, prev_placement_id, prev_img_col - run_length, prev_img_row - 1, run_length, region);
-    }
+    if (count) put_cell_image(self, row, x + line->xnum - count, first.image_id, first.placement_id, first.column, first.row, count, region);
 }
 
 static void
@@ -9808,8 +9893,10 @@ static PyObject *
 resize(Screen *self, PyObject *args) {
     unsigned int a = 1, b = 1;
     if (!PyArg_ParseTuple(args, "|II", &a, &b)) return NULL;
-    screen_resize(self, a, b);
-    if (PyErr_Occurred()) return NULL;
+    if (!screen_resize(self, a, b)) {
+        if (!PyErr_Occurred()) PyErr_NoMemory();
+        return NULL;
+    }
     Py_RETURN_NONE;
 }
 

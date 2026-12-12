@@ -262,37 +262,8 @@ search:
 	return num_of_prompt_lines, num_of_prompt_lines_above_cursor
 }
 
-// A blank line at the cursor, where output starts, must be preserved by
-// reflow, so a dummy char is inserted. Returns true if it was.
-func (self *Screen) preserve_blank_output_start_line(cursor *Cursor, lb *LineBuf) bool {
-	if cursor.X == 0 && cursor.Y < lb.ynum && !(cursor.Y > 0 && lb.LineEndsWithContinuation(cursor.Y-1)) {
-		if cells := lb.cells_for_line(cursor.Y); !cells[0].HasText() {
-			cells[0].SetChar('<')
-			cursor.X++
-			return true
-		}
-	}
-	return false
-}
-
-// The cursor was moved past the marker, so the marker is just before it. It is
-// not necessarily at the start of the line, as rewrap places it after the lower
-// rows of multiline chars from the lines above.
-func remove_blank_output_line_reservation_marker(cursor *Cursor, lb *LineBuf) {
-	if cursor.Y >= lb.ynum {
-		return
-	}
-	cells := lb.cells_for_line(cursor.Y)
-	is_marker := func(x uint) bool { return cells[x].W2.Is_multicell() == 0 && cells[x].IsChar('<') }
-	x := uint(0)
-	if cursor.X > 0 {
-		x = min(cursor.X, lb.xnum) - 1
-	}
-	if !is_marker(x) {
-		x = 0
-	}
-	if is_marker(x) {
-		cells[x].SetChar(0)
-	}
-	cursor.X = x
+func should_preserve_blank_output_start_line(cursor *Cursor, lb *LineBuf) bool {
+	return cursor.X == 0 && cursor.Y < lb.ynum &&
+		!(cursor.Y > 0 && lb.LineEndsWithContinuation(cursor.Y-1)) &&
+		!lb.cells_for_line(cursor.Y)[0].HasText()
 }

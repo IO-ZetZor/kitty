@@ -79,6 +79,7 @@ typedef union CPUCell {
         char_type halign : HALIGN_BITS;
         char_type next_char_was_wrapped : 1;
         char_type is_multicell : 1;
+        // Set on a blank cell to keep it as padding when lines rewrap.
         char_type natural_width : 1;
         char_type x : WIDTH_BITS + SCALE_BITS;
         char_type y : SCALE_BITS;

@@ -110,6 +110,68 @@ func TestGraphicsCommandsDirtyTheScreenAsInC(t *testing.T) {
 	}
 }
 
+func TestImagePlacementReflow(t *testing.T) {
+	s, err := NewScreen(4, 16, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Draw([]rune("wxyzabc界"))
+	s.CursorPosition(2, 4)
+	s.HandleGraphicsCommand(&GraphicsCommand{Action: 'T', Id: 42, Placement_id: 1, Format: graphics_format_rgb, Data_width: 1, Data_height: 1, Cursor_movement: 1}, []byte{1, 2, 3})
+	s.CursorPosition(4, 1)
+	ref := s.grman.img_by_client_id(42).ref_by_client_id(1)
+	for _, p := range []struct {
+		columns uint
+		x, y    int32
+	}{{4, 3, 1}, {10, 7, 0}, {4, 3, 1}, {1, 1, 6}, {4, 3, 1}} {
+		if err := s.Resize(s.lines, p.columns); err != nil {
+			t.Fatal(err)
+		}
+		if ref.start_column != p.x || ref.start_row != p.y {
+			t.Errorf("at width %d, wanted image at (%d, %d), got (%d, %d)", p.columns, p.x, p.y, ref.start_column, ref.start_row)
+		}
+	}
+	s.CursorPosition(1, 2)
+	s.HandleGraphicsCommand(&GraphicsCommand{Action: 'p', Id: 42, Placement_id: 1, Cursor_movement: 1}, nil)
+	if err := s.Resize(s.lines, 1); err != nil {
+		t.Fatal(err)
+	}
+	if ref.start_column != 0 || ref.start_row != 1 {
+		t.Errorf("replacement placement should be at (0, 1), got (%d, %d)", ref.start_column, ref.start_row)
+	}
+}
+
+func TestRelativeImageScrollAfterResize(t *testing.T) {
+	s, err := NewScreen(8, 6, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	px := []byte{1, 2, 3}
+	s.CursorPosition(5, 1)
+	s.Draw([]rune("parent"))
+	s.CursorPosition(5, 1)
+	s.HandleGraphicsCommand(&GraphicsCommand{Action: 'T', Id: 42, Placement_id: 5, Format: graphics_format_rgb, Data_width: 1, Data_height: 1, Num_lines: 2, Cursor_movement: 1}, px)
+	s.CursorPosition(1, 1)
+	s.HandleGraphicsCommand(&GraphicsCommand{Action: 'T', Id: 43, Format: graphics_format_rgb, Data_width: 1, Data_height: 1, Parent_id: 42, Parent_placement_id: 5}, px)
+	s.CursorPosition(6, 1)
+	s.Draw([]rune("end"))
+	if err := s.Resize(4, 4); err != nil {
+		t.Fatal(err)
+	}
+	for range 8 {
+		s.Index()
+	}
+	child := s.grman.img_by_client_id(43)
+	if child == nil || len(child.refs) != 1 {
+		t.Fatal("relative placement disappeared before its parent")
+	}
+	s.Index()
+	s.Index()
+	if s.grman.img_by_client_id(43) != nil {
+		t.Fatal("relative placement survived the eviction of its parent")
+	}
+}
+
 func png_chunk(name string, data ...byte) []byte {
 	ans := binary.BigEndian.AppendUint32(nil, uint32(len(data)))
 	ans = append(ans, name...)
@@ -211,7 +273,7 @@ func TestGraphicsCommandErrorsAreLogged(t *testing.T) {
 	var logged []string
 	gm := new_graphics_manager(&ImageFilePolicy{LogError: func(msg string) { logged = append(logged, msg) }})
 	for _, g := range []GraphicsCommand{{Action: 'Z'}, {Action: 'd', Delete_action: 'W'}, {Action: 'p'}, {Action: 'q'}} {
-		gm.handle_command(&g, nil, &Cursor{}, cell_pixel_size{width: 1, height: 1})
+		gm.handle_command(&g, nil, &Cursor{}, graphics_view{cell: cell_pixel_size{width: 1, height: 1}})
 	}
 	expected := []string{
 		"Unknown graphics command action: Z", "Unknown graphics command delete action: W",

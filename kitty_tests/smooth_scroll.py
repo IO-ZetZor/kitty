@@ -617,6 +617,46 @@ class TestSmoothScroll(BaseTest):
         ae(s.smooth_scroll(1, -H), -1)
         ae(rows(), [(3, 4)])
 
+    def test_smooth_scroll_moves_a_cropped_placement(self):
+        from .graphics import put_helpers
+
+        cw, ch = 10, H
+        s, _, _, put_image, _, _, _ = put_helpers(self, cw, ch, cols=10, lines=8)
+        s.cursor_position(3, 3)
+        put_image(s, 2 * cw, 2 * ch, num_cols=2, num_lines=2, cursor_movement=1)
+        s.set_margins(3, 6)
+        s.cursor_position(6, 1)
+        s.index()
+        s.set_margins(1, 8)
+        s.cursor_position(3, 5)
+        put_image(s, 2 * cw, ch, num_cols=2, num_lines=1, cursor_movement=1, z=1)
+        before = [layer['dest_rect']['left'] for layer in s.update_graphics_layers()]
+        self.assertTrue(s.smooth_scroll_define(2, 1, 2, 8, 3, 2, False, True))
+        self.ae(s.smooth_scroll(2, cw), 1)
+        layers = s.update_graphics_layers()
+        self.ae(len(layers), 2)
+        for layer, left in zip(layers, before):
+            self.assertAlmostEqual(layer['dest_rect']['left'], left - 2 / s.columns)
+            self.assertTrue(layer['smooth_scroll_region'])
+
+    def test_relative_placement_follows_virtual_parent_into_smooth_scroll_overflow(self):
+        from .graphics import put_helpers
+
+        cw, ch = 10, H
+        s, _, _, put_image, _, _, _ = put_helpers(self, cw, ch, cols=10, lines=8, options={'pixel_scroll': True})
+        put_image(s, cw, ch, id=42, placement_id=5, unicode_placeholder=1, num_cols=1, num_lines=1)
+        put_image(s, cw, ch, id=43, parent_id=42, parent_placement_id=5, offset_from_parent_y=1, z=5, cursor_movement=1)
+        s.cursor_position(3, 3)
+        s.apply_sgr('38;5;42;58;5;5')
+        s.draw('\U0010eeee\u0305\u0305')
+        self.assertTrue(s.smooth_scroll_define(1, 2, 2, 8, 6, 2))
+        self.ae(s.smooth_scroll(1, 1), 1)
+        s.update_only_line_graphics_data()
+        layers = s.update_graphics_layers()
+        self.ae([layer['z_index'] for layer in layers], [-1, 5])
+        self.ae({layer['smooth_scroll_region'] for layer in layers}, {1})
+        self.assertAlmostEqual((layers[1]['dest_rect']['top'] + 1) * s.lines / 2, 3 - 1 / ch, places=6)
+
     def test_smooth_scroll_placeholder_edge_rows(self):
         # Images from unicode placeholders in the partially visible rows at the
         # edges of a vertically scrolling region are drawn from the cells of

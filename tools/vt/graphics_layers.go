@@ -84,10 +84,8 @@ func (self *graphics_manager) resolve_parent_offset(ref *image_ref) (start_row, 
 func (self *graphics_manager) update_layers(
 	scrolled_by uint, scroll_offset_lines, screen_left, screen_top, dx, dy float32, num_cols, num_rows uint, cell cell_pixel_size,
 ) (ans []image_render_data) {
-	screen_width, screen_height := dx*float32(num_cols), dy*float32(num_rows)
+	screen_bottom := screen_top + dy*float32(num_rows)
 	// NDC y increases downwards
-	screen_bottom := screen_top + screen_height
-	screen_width_px, screen_height_px := float32(num_cols*uint(cell.width)), float32(num_rows*uint(cell.height))
 	y0 := screen_top + dy*(float32(scrolled_by)+scroll_offset_lines)
 
 	// Refs and images are removed in place, without copying the slices, so the index does not move past the next one
@@ -114,41 +112,27 @@ func (self *graphics_manager) update_layers(
 				}
 				start_row, start_column = r, c
 			}
-			var r image_rect
-			r.top = y0 + float32(start_row)*dy + dy*float32(ref.cell_y_offset)/float32(cell.height)
-			r.left = screen_left + float32(start_column)*dx + dx*float32(ref.cell_x_offset)/float32(cell.width)
-			nr, nc := int32(ref.num_rows), int32(ref.num_cols)
-			if nr != 0 {
-				r.bottom = y0 + float32(start_row+nr)*dy
-				if nc != 0 {
-					r.right = screen_left + float32(start_column+nc)*dx
-				} else {
-					height_px := (float64(r.bottom) - float64(r.top)) / float64(screen_height) * float64(screen_height_px)
-					width_px := height_px * float64(ref.src_width) / float64(ref.src_height)
-					r.right = r.left + float32((width_px/float64(screen_width_px))*float64(screen_width))
-				}
-			} else {
-				if nc != 0 {
-					r.right = screen_left + float32(start_column+nc)*dx
-				} else {
-					r.right = r.left + screen_width*ref.src_width/screen_width_px
-				}
-				width_px := (float64(r.right) - float64(r.left)) / float64(screen_width) * float64(screen_width_px)
-				height_px := width_px * float64(ref.src_height) / float64(ref.src_width)
-				r.bottom = r.top + float32((height_px/float64(screen_height_px))*float64(screen_height))
+			b := ref.retained_bounds(int64(start_column), int64(start_row), cell)
+			r := image_rect{
+				left:   screen_left + float32(b.left)*dx,
+				top:    y0 + float32(b.top)*dy,
+				right:  screen_left + float32(b.right)*dx,
+				bottom: y0 + float32(b.bottom)*dy,
 			}
 			if r.top >= screen_bottom || r.bottom <= screen_top { // not visible
 				continue
 			}
+			src := ref.src_rect
 			rd := image_render_data{
-				dest_rect: r, src_rect: ref.src_rect, z_index: ref.z_index, image_id: img.internal_id, ref_id: ref.internal_id,
+				dest_rect: r, src_rect: src, z_index: ref.z_index, image_id: img.internal_id, ref_id: ref.internal_id,
 				indexed_px_sz: img.indexed_px_sz,
 			}
 			if img.indexed_px_sz != 0 {
-				// The rect is in normalized device co-ordinates, so allow for rounding errors
-				width_px := (r.right - r.left) / screen_width * screen_width_px
-				height_px := (r.bottom - r.top) / screen_height * screen_height_px
-				rd.is_unscaled = math.Abs(float64(width_px-ref.src_width)) < 0.01 && math.Abs(float64(height_px-ref.src_height)) < 0.01
+				src_width := float64(ref.src_width)
+				src_height := float64(ref.retained_bottom-ref.retained_top) * float64(ref.src_height)
+				width_px := (b.right - b.left) * float64(cell.width)
+				height_px := (b.bottom - b.top) * float64(cell.height)
+				rd.is_unscaled = math.Abs(width_px-src_width) < 0.01 && math.Abs(height_px-src_height) < 0.01
 			}
 			ans = append(ans, rd)
 			img.is_drawn = true

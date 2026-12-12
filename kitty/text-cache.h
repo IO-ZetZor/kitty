@@ -66,6 +66,8 @@ TextCache *tc_decref(TextCache *self);
 void tc_chars_at_index(const TextCache *self, char_type idx, ListOfChars *ans);
 unsigned tc_chars_at_index_ansi(const TextCache *self, char_type idx, ANSIBuf *output);
 char_type tc_get_or_insert_chars(TextCache *self, const ListOfChars *chars);
+char_type tc_get_or_insert_placeholder(TextCache *self, ListOfChars *chars, uint32_t packed_row_and_id, uint32_t column);
+bool tc_placeholder_at_index(const TextCache *self, char_type idx, uint32_t *packed_row_and_id, uint32_t *column);
 // Glyph protocol print time binding: cells whose text was printed when a
 // glyph was registered for its first codepoint store the glyph in their entry,
 // which holds a reference to it.

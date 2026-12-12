@@ -3,6 +3,11 @@
     "Tests of the Screen, see kitty_tests/parser_tests.json for the format."
   ],
   "tests": [
+    {"name": "rewrap_preserves_cursor_padding", "screen": {"cols": 12, "lines": 10}, "steps": [
+      {"input": "\\x1b[7Cabc", "lines": {"0": "       abc"}},
+      {"ops": [["resize", 10, 3]]},
+      {"ops": [["resize", 10, 12]], "lines": {"0": "       abc"}}
+    ]},
     {"name": "backspace_wide_characters", "steps": [
       {"ops": [["draw", "⛅"]], "cursor": {"x": 2}},
       {"ops": [["backspace"], ["draw", " "], ["backspace"]], "cursor": {"x": 1}}

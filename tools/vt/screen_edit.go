@@ -13,7 +13,6 @@ var _ = fmt.Print
 func (self *Screen) index_up(top, bottom uint, add_to_history bool) {
 	self.nuke_multiline_chars_torn_by_scroll(top, bottom, true, add_to_history)
 	self.linebuf.Index(top, bottom)
-	self.index_graphics(-1, add_to_history, top, bottom)
 	if add_to_history {
 		// the line that was at top is now at bottom, only the cells that are not blank are copied
 		lb := self.linebuf
@@ -23,6 +22,7 @@ func (self *Screen) index_up(top, bottom uint, add_to_history bool) {
 			self.scrolled_by++
 		}
 	}
+	self.index_graphics(-1, add_to_history, top, bottom)
 	self.last_visited_prompt_index(top, bottom, true, add_to_history)
 	self.index_selection(true, top, bottom, add_to_history)
 	self.linebuf.ClearLine(bottom, true)
@@ -188,7 +188,7 @@ func (self *Screen) EraseInDisplay(how uint, private bool) {
 		fallthrough
 	case 2, 3:
 		self.clear_extra_cursors()
-		self.grman.clear(how == 3)
+		self.grman.clear(how == 3 || !self.IsMainLineBuf(), self.graphics_view())
 		a, b = 0, self.lines
 	default:
 		return
@@ -400,6 +400,7 @@ func (self *Screen) RepeatCharacter(count uint) {
 // Remove all the lines in the history
 func (self *Screen) ClearScrollback() {
 	self.historybuf.Clear()
+	self.main_grman.trim_history(0, self.cell_pixel_size())
 	self.scrolled_by = 0
 	// a multiline char that extended into the history is cut off
 	cells := self.main_linebuf.Line(0).Cells

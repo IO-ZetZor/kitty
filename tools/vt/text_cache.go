@@ -27,6 +27,8 @@ type TextCache struct {
 	// The offset in chars of the start of each entry and its hash, in one slice so that adding an entry grows one
 	// buffer. There is one more item than there are entries, whose start is the end of the last entry.
 	meta []text_cache_meta
+	// Reflow can give identical placeholder text different decoded tiles.
+	placeholder_tiles map[uint32]placeholder_tile
 	// An open addressing hash table of the indices of the entries plus one, zero is an empty slot
 	table              []uint32
 	adds_since_last_gc uint32
@@ -53,6 +55,7 @@ func (self *TextCache) reset(expected_entries uint32) {
 	self.chars = make([]rune, 0, 4*expected_entries)
 	self.meta = append(make([]text_cache_meta, 0, expected_entries+1), text_cache_meta{})
 	self.table = make([]uint32, max(initial_text_cache_table_size, 2<<bits.Len32(expected_entries)))
+	self.placeholder_tiles = nil
 }
 
 func hash_chars(chars []rune) uint32 {
@@ -107,16 +110,16 @@ func (self *TextCache) LastCharAtIndex(idx uint32) rune {
 }
 
 // Add an entry known not to be in the cache, whose hash is h
-func (self *TextCache) insert_new(key []rune, h uint32) uint32 {
+func (self *TextCache) insert_new(key []rune, h uint32, tile placeholder_tile) uint32 {
 	mask := uint32(len(self.table) - 1)
 	slot := h & mask
 	for self.table[slot] != 0 {
 		slot = (slot + 1) & mask
 	}
-	return self.add_at(slot, key, h)
+	return self.add_at(slot, key, h, tile)
 }
 
-func (self *TextCache) add_at(slot uint32, key []rune, h uint32) (idx uint32) {
+func (self *TextCache) add_at(slot uint32, key []rune, h uint32, tile placeholder_tile) (idx uint32) {
 	if uint64(len(self.meta)) > max_text_cache_entries {
 		panic("Too many items in TextCache")
 	}
@@ -124,6 +127,12 @@ func (self *TextCache) add_at(slot uint32, key []rune, h uint32) (idx uint32) {
 	self.chars = append(self.chars, key...)
 	self.meta[idx].hash = h
 	self.meta = append(self.meta, text_cache_meta{start: uint32(len(self.chars))})
+	if tile.row != 0 {
+		if self.placeholder_tiles == nil {
+			self.placeholder_tiles = make(map[uint32]placeholder_tile)
+		}
+		self.placeholder_tiles[idx] = tile
+	}
 	self.table[slot] = idx + 1
 	if 2*int(idx+1) > len(self.table) {
 		self.grow_table()
@@ -131,8 +140,11 @@ func (self *TextCache) add_at(slot uint32, key []rune, h uint32) (idx uint32) {
 	return idx
 }
 
-func (self *TextCache) get_or_insert(key []rune) (idx uint32, added bool) {
+func (self *TextCache) get_or_insert(key []rune, tile placeholder_tile) (idx uint32, added bool) {
 	h := hash_chars(key)
+	if tile.row != 0 {
+		h ^= hash_chars([]rune{rune(tile.row), rune(tile.column), rune(tile.image_byte)})
+	}
 	mask := uint32(len(self.table) - 1)
 	slot := h & mask
 	for {
@@ -140,12 +152,12 @@ func (self *TextCache) get_or_insert(key []rune) (idx uint32, added bool) {
 		if v == 0 {
 			break
 		}
-		if i := v - 1; self.meta[i].hash == h && slices.Equal(self.entry(i), key) {
+		if i := v - 1; self.meta[i].hash == h && slices.Equal(self.entry(i), key) && self.placeholder_tiles[i] == tile {
 			return i, false
 		}
 		slot = (slot + 1) & mask
 	}
-	return self.add_at(slot, key, h), true
+	return self.add_at(slot, key, h, tile), true
 }
 
 // Double the size of the hash table, keeping the load below one half
@@ -164,7 +176,11 @@ func (self *TextCache) grow_table() {
 
 // Return the index of the specified, non empty, text, adding it if needed.
 func (self *TextCache) GetOrInsertChars(chars []rune) uint32 {
-	idx, added := self.get_or_insert(chars)
+	return self.get_or_insert_placeholder_tile(chars, placeholder_tile{})
+}
+
+func (self *TextCache) get_or_insert_placeholder_tile(chars []rune, tile placeholder_tile) uint32 {
+	idx, added := self.get_or_insert(chars, tile)
 	if added {
 		self.adds_since_last_gc++
 	}
@@ -178,8 +194,9 @@ func (self *TextCache) ShouldGC() bool {
 }
 
 type TextCacheGC struct {
-	old_chars []rune
-	old_meta  []text_cache_meta
+	old_chars             []rune
+	old_meta              []text_cache_meta
+	old_placeholder_tiles map[uint32]placeholder_tile
 	// old index -> new index + 1, 0 means not yet remapped
 	remap []uint32
 }
@@ -188,7 +205,9 @@ type TextCacheGC struct {
 const max_reserved_text_cache_entries = 1 << 20
 
 func (self *TextCache) GCBegin() *TextCacheGC {
-	gc := &TextCacheGC{old_chars: self.chars, old_meta: self.meta, remap: make([]uint32, max(1, len(self.meta)))}
+	gc := &TextCacheGC{
+		old_chars: self.chars, old_meta: self.meta, old_placeholder_tiles: self.placeholder_tiles, remap: make([]uint32, max(1, len(self.meta))),
+	}
 	// The live entries are about as many as there were after the last collection, and the next collection is
 	// after as many more are added, so the room for them is reserved now rather than by growing the buffers
 	self.reset(min(2*self.adds_between_gcs+text_cache_adds_between_gcs, max_reserved_text_cache_entries))
@@ -203,7 +222,8 @@ func (self *TextCache) GCMapIndex(gc *TextCacheGC, old_idx uint32) (new_idx uint
 	}
 	if gc.remap[old_idx] == 0 {
 		// The entries of the old cache are all different, so none of these is already in the cache
-		idx := self.insert_new(gc.old_chars[gc.old_meta[old_idx].start:gc.old_meta[old_idx+1].start], gc.old_meta[old_idx].hash)
+		idx := self.insert_new(gc.old_chars[gc.old_meta[old_idx].start:gc.old_meta[old_idx+1].start], gc.old_meta[old_idx].hash,
+			gc.old_placeholder_tiles[old_idx])
 		gc.remap[old_idx] = idx + 1
 	}
 	return gc.remap[old_idx] - 1, true

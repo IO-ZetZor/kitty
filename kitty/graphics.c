@@ -11,6 +11,7 @@
 #include "gpu.h"
 #include "disk-cache.h"
 #include "iqsort.h"
+#include "resize.h"
 #include "safe-wrappers.h"
 #include "simd-string.h"
 
@@ -255,6 +256,7 @@ set_layers_dirty(GraphicsManager *self) {
 static image_map_itr
 remove_image_itr(GraphicsManager *self, image_map_itr i) {
     free_image(self, i.data->val);
+    self->ancestry_dirty = true;
     set_layers_dirty(self);
     return vt_erase_itr(&self->images_by_internal_id, i);
 }
@@ -1249,32 +1251,60 @@ update_src_rect(ImageRef *ref, Image *img) {
 
 static void
 update_dest_rect(ImageRef *ref, uint32_t num_cols, uint32_t num_rows, CellPixelSize cell) {
-    uint32_t t;
     const bool auto_cols = num_cols == 0, auto_rows = num_rows == 0;
     if (auto_cols) {
-        if (auto_rows) {
-            t = (uint32_t)(ref->src_width + ref->cell_x_offset);
-            num_cols = t / cell.width;
-            if (t > num_cols * cell.width) num_cols += 1;
-        } else {
-            double height_px = cell.height * num_rows + ref->cell_y_offset;
-            double width_px = height_px * ref->src_width / (double)ref->src_height;
-            num_cols = (uint32_t)ceil(width_px / cell.width);
-        }
+        double width = auto_rows ? floor(ref->src_width + ref->cell_x_offset) :
+            ((double)cell.height * num_rows + ref->cell_y_offset) * ref->src_width / ref->src_height;
+        num_cols = (uint32_t)MIN(UINT32_MAX, ceil(width / cell.width));
     }
     if (auto_rows) {
-        if (auto_cols) {
-            t = (uint32_t)(ref->src_height + ref->cell_y_offset);
-            num_rows = t / cell.height;
-            if (t > num_rows * cell.height) num_rows += 1;
-        } else {
-            double width_px = cell.width * num_cols + ref->cell_x_offset;
-            double height_px = width_px * ref->src_height / (double)ref->src_width;
-            num_rows = (uint32_t)ceil(height_px / cell.height);
-        }
+        double height = auto_cols ? floor(ref->src_height + ref->cell_y_offset) :
+            ((double)cell.width * num_cols + ref->cell_x_offset) * ref->src_height / ref->src_width;
+        num_rows = (uint32_t)MIN(UINT32_MAX, ceil(height / cell.height));
     }
     ref->effective_num_rows = num_rows;
     ref->effective_num_cols = num_cols;
+}
+
+static const PlacementBounds full_image = {.left = 0, .top = 0, .right = 1, .bottom = 1};
+
+static PlacementBounds
+placement_bounds(const ImageRef *ref, int64_t row, int64_t column, CellPixelSize cell) {
+    PlacementBounds b = {
+        .left = (double)column * cell.width + ref->cell_x_offset,
+        .top = (double)row * cell.height + ref->cell_y_offset,
+    };
+    if (ref->num_rows) {
+        double height = (double)ref->num_rows * cell.height - ref->cell_y_offset;
+        b.bottom = b.top + height;
+        b.right = b.left + (ref->num_cols ? (double)ref->num_cols * cell.width - ref->cell_x_offset : height * ref->src_width / ref->src_height);
+    } else {
+        double width = ref->num_cols ? (double)ref->num_cols * cell.width - ref->cell_x_offset : ref->src_width;
+        b.right = b.left + width;
+        b.bottom = b.top + width * ref->src_height / ref->src_width;
+    }
+    return b;
+}
+
+static PlacementBounds
+interpolate_bounds(PlacementBounds b, PlacementBounds fraction) {
+    const double width = b.right - b.left, height = b.bottom - b.top;
+    return (PlacementBounds){
+        .left = b.left + fraction.left * width, .right = b.left + fraction.right * width,
+        .top = b.top + fraction.top * height, .bottom = b.top + fraction.bottom * height,
+    };
+}
+
+static PlacementBounds
+retained_bounds(const ImageRef *ref, int64_t row, int64_t column, CellPixelSize cell) {
+    return interpolate_bounds(placement_bounds(ref, row, column, cell), ref->retained);
+}
+
+static PlacementBounds
+bounds_in_cells(const ImageRef *ref, int64_t row, int64_t column, CellPixelSize cell) {
+    const PlacementBounds b = retained_bounds(ref, row, column, cell);
+    return (PlacementBounds){.left = b.left / cell.width, .top = b.top / cell.height,
+                            .right = b.right / cell.width, .bottom = b.bottom / cell.height};
 }
 
 static ImageRef *
@@ -1282,6 +1312,7 @@ create_ref(Image *img, ImageRef *clone_from) {
     ImageRef *ans = calloc(1, sizeof(ImageRef));
     if (!ans) fatal("Out of memory creating ImageRef");
     if (clone_from) *ans = *clone_from;
+    else ans->retained = full_image;
     ans->internal_id = next_id(&img->ref_id_counter);
     if (vt_is_end(vt_insert(&img->refs_by_internal_id, ans->internal_id, ans))) fatal("Out of memory");
     return ans;
@@ -1290,6 +1321,65 @@ create_ref(Image *img, ImageRef *clone_from) {
 static inline bool
 is_cell_image(const ImageRef *self) {
     return self->virtual_ref_id != 0;
+}
+
+static ImageRef *
+virtual_placement(const Image *img, uint32_t placement_id) {
+    iter_refs((Image *)img) {
+        ImageRef *ref = i.data->val;
+        if (ref->is_virtual_ref && (!placement_id || placement_id == ref->client_id)) return ref;
+    }
+    return NULL;
+}
+
+typedef struct {
+    double scale, left, top;
+} VirtualImageFit;
+
+static VirtualImageFit
+virtual_image_fit(const Image *img, const ImageRef *ref, CellPixelSize cell) {
+    const double width = (double)cell.width * (ref->num_cols ? ref->num_cols : (img->width + cell.width - 1) / cell.width);
+    const double height = (double)cell.height * (ref->num_rows ? ref->num_rows : (img->height + cell.height - 1) / cell.height);
+    const double scale = MIN(width / img->width, height / img->height);
+    return (VirtualImageFit){
+        .scale = scale, .left = (width - scale * img->width) / 2, .top = (height - scale * img->height) / 2,
+    };
+}
+
+bool
+grman_reset_virtual_origins(GraphicsManager *self) {
+    if (!self->has_relative_placements || !self->has_virtual_placements) return false;
+    self->has_virtual_placements = false;
+    iter_images(self) {
+        Image *img = i.data->val;
+        iter_refs(img) {
+            ImageRef *ref = i.data->val;
+            if (ref->is_virtual_ref) {
+                ref->virtual_origin_valid = false;
+                ref->smooth_scroll_region = 0;
+                self->has_virtual_placements = true;
+            }
+        }
+    }
+    if (self->has_virtual_placements) set_layers_dirty(self);
+    return self->has_virtual_placements;
+}
+
+void
+grman_note_placeholder(GraphicsManager *self, int32_t row, int32_t column, uint32_t image_id, uint32_t placement_id,
+                       uint32_t img_col, uint32_t img_row, uint32_t region, CellPixelSize cell) {
+    Image *img = image_id ? img_by_client_id(self, image_id) : NULL;
+    ImageRef *ref = img && img->root_frame_data_loaded ? virtual_placement(img, placement_id) : NULL;
+    if (!ref) return;
+    const VirtualImageFit fit = virtual_image_fit(img, ref, cell);
+    const double left = (double)img_col * cell.width, top = (double)img_row * cell.height;
+    if (left >= fit.left + fit.scale * img->width || left + cell.width <= fit.left ||
+        top >= fit.top + fit.scale * img->height || top + cell.height <= fit.top) return;
+    if (!ref->virtual_origin_valid || row < ref->start_row || column < ref->start_column) ref->smooth_scroll_region = 0;
+    if (!ref->virtual_origin_valid || row < ref->start_row) ref->start_row = row;
+    if (!ref->virtual_origin_valid || column < ref->start_column) ref->start_column = column;
+    if (row == ref->start_row && column == ref->start_column && region) ref->smooth_scroll_region = region;
+    ref->virtual_origin_valid = true;
 }
 
 // Create a real image ref for a virtual image ref (placement) positioned in the
@@ -1325,44 +1415,17 @@ grman_put_cell_image(
     uint32_t rows,
     uint32_t smooth_scroll_region,
     CellPixelSize cell) {
-    Image *img = img_by_client_id(self, image_id);
+    Image *img = image_id ? img_by_client_id(self, image_id) : NULL;
     if (img == NULL) return;
 
-    ImageRef *virt_img_ref = NULL;
-    if (placement_id) {
-        // Find the placement by the id. It must be a virtual placement.
-        iter_refs(img) {
-            ImageRef *r = i.data->val;
-            if (r->is_virtual_ref && r->client_id == placement_id) {
-                virt_img_ref = r;
-                break;
-            }
-        }
-    } else {
-        // Find the first virtual image placement.
-        iter_refs(img) {
-            ImageRef *r = i.data->val;
-            if (r->is_virtual_ref) {
-                virt_img_ref = r;
-                break;
-            }
-        }
-    }
-
+    ImageRef *virt_img_ref = virtual_placement(img, placement_id);
     if (!virt_img_ref) return;
 
     // Create the ref structure on stack first. We will not create a real
     // reference if the image is completely out of bounds.
-    ImageRef ref = {0};
+    ImageRef ref = {.retained = full_image};
     ref.virtual_ref_id = virt_img_ref->internal_id;
     ref.smooth_scroll_region = smooth_scroll_region;
-
-    uint32_t img_rows = virt_img_ref->num_rows;
-    uint32_t img_columns = virt_img_ref->num_cols;
-    // If the number of columns or rows for the image is not set, compute them
-    // in such a way that the image is as close as possible to its natural size.
-    if (img_columns == 0) img_columns = (img->width + cell.width - 1) / cell.width;
-    if (img_rows == 0) img_rows = (img->height + cell.height - 1) / cell.height;
 
     ref.start_row = screen_row;
     ref.start_column = screen_col;
@@ -1375,22 +1438,8 @@ grman_put_cell_image(
     // coordinates is done by the following formula:
     //    x_dst = x_src * x_scale + x_offset
     //    y_dst = y_src * y_scale + y_offset
-    float x_offset, y_offset, x_scale, y_scale;
-
-    // Fit the image to the box while preserving aspect ratio
-    if (img->width * img_rows * cell.height > img->height * img_columns * cell.width) {
-        // Fit to width and center vertically.
-        x_offset = 0;
-        x_scale = (float)(img_columns * cell.width) / MAX(1u, img->width);
-        y_scale = x_scale;
-        y_offset = (img_rows * cell.height - img->height * y_scale) / 2;
-    } else {
-        // Fit to height and center horizontally.
-        y_offset = 0;
-        y_scale = (float)(img_rows * cell.height) / MAX(1u, img->height);
-        x_scale = y_scale;
-        x_offset = (img_columns * cell.width - img->width * x_scale) / 2;
-    }
+    const VirtualImageFit fit = virtual_image_fit(img, virt_img_ref, cell);
+    const double x_offset = fit.left, y_offset = fit.top, x_scale = fit.scale, y_scale = fit.scale;
 
     // Now we can compute source (image) coordinates from destination (box)
     // coordinates by formula:
@@ -1398,16 +1447,16 @@ grman_put_cell_image(
     //     y_src = (y_dst - y_offset) / y_scale
 
     // Destination (box) coordinates of the rectangle we want to display.
-    uint32_t x_dst = img_col * cell.width;
-    uint32_t y_dst = img_row * cell.height;
-    uint32_t w_dst = columns * cell.width;
-    uint32_t h_dst = rows * cell.height;
+    const double x_dst = (double)img_col * cell.width, y_dst = (double)img_row * cell.height;
+    const double w_dst = (double)columns * cell.width, h_dst = (double)rows * cell.height;
+    if (x_dst >= x_offset + x_scale * img->width || x_dst + w_dst <= x_offset ||
+        y_dst >= y_offset + y_scale * img->height || y_dst + h_dst <= y_offset) return;
 
     // Compute the source coordinates of the rectangle.
-    ref.src_x = (x_dst - x_offset) / x_scale;
-    ref.src_y = (y_dst - y_offset) / y_scale;
-    ref.src_width = w_dst / x_scale;
-    ref.src_height = h_dst / y_scale;
+    ref.src_x = (float)((x_dst - x_offset) / x_scale);
+    ref.src_y = (float)((y_dst - y_offset) / y_scale);
+    ref.src_width = (float)(w_dst / x_scale);
+    ref.src_height = (float)(h_dst / y_scale);
 
     // If the top left corner is out of bounds of the source image, we can
     // adjust cell offsets and the starting row/column. And if the rectangle is
@@ -1441,14 +1490,14 @@ grman_put_cell_image(
         float redundant_w = ref.src_x + ref.src_width - img->width;
         uint32_t redundant_cols = (uint32_t)(redundant_w * x_scale) / cell.width;
         if (ref.num_cols <= redundant_cols) return;
-        ref.src_width -= redundant_cols * cell.width / x_scale;
+        ref.src_width -= (float)((double)redundant_cols * cell.width / x_scale);
         ref.num_cols -= redundant_cols;
     }
     if (ref.src_y + ref.src_height > img->height) {
         float redundant_h = ref.src_y + ref.src_height - img->height;
         uint32_t redundant_rows = (uint32_t)(redundant_h * y_scale) / cell.height;
         if (ref.num_rows <= redundant_rows) return;
-        ref.src_height -= redundant_rows * cell.height / y_scale;
+        ref.src_height -= (float)((double)redundant_rows * cell.height / y_scale);
         ref.num_rows -= redundant_rows;
     }
 
@@ -1465,8 +1514,7 @@ grman_put_cell_image(
     update_dest_rect(real_ref, ref.num_cols, ref.num_rows, cell);
 }
 
-static void remove_ref(Image *img, ImageRef *ref);
-static ref_map_itr remove_ref_itr(Image *img, ref_map_itr x);
+static void remove_ref(GraphicsManager *self, Image *img, ImageRef *ref);
 
 static bool
 has_good_ancestry(GraphicsManager *self, ImageRef *ref) {
@@ -1522,11 +1570,7 @@ handle_put_command(GraphicsManager *self, const GraphicsCommand *g, Cursor *c, b
             set_command_failed_response("ENOPARENT", "Put command refers to a parent image with id: %u that does not exist", g->parent_id);
             return g->id;
         }
-        if (!vt_size(&parent->refs_by_internal_id)) {
-            set_command_failed_response("ENOPARENT", "Put command refers to a parent image with id: %u that has no placements", g->parent_id);
-            return g->id;
-        }
-        ImageRef *parent_ref = vt_first(&parent->refs_by_internal_id).data->val;
+        ImageRef *parent_ref = NULL;
         if (g->parent_placement_id) {
             parent_ref = ref_by_client_id(parent, g->parent_placement_id);
             if (!parent_ref) {
@@ -1535,6 +1579,17 @@ handle_put_command(GraphicsManager *self, const GraphicsCommand *g, Cursor *c, b
                     "Put command refers to a parent image placement with id: %u and placement id: %u that does not exist",
                     g->parent_id,
                     g->parent_placement_id);
+                return g->id;
+            }
+        } else {
+            iter_refs(parent) {
+                if (!is_cell_image(i.data->val)) {
+                    parent_ref = i.data->val;
+                    break;
+                }
+            }
+            if (!parent_ref) {
+                set_command_failed_response("ENOPARENT", "Put command refers to a parent image with id: %u that has no placements", g->parent_id);
                 return g->id;
             }
         }
@@ -1578,8 +1633,14 @@ handle_put_command(GraphicsManager *self, const GraphicsCommand *g, Cursor *c, b
     ref->z_index = g->z_index;
     ref->start_row = c->y;
     ref->start_column = c->x;
-    ref->cell_x_offset = MIN(g->cell_x_offset, cell.width - 1);
-    ref->cell_y_offset = MIN(g->cell_y_offset, cell.height - 1);
+    ref->rewrap_column_offset = ref->rewrap_row_offset = 0;
+    ref->rewrap_anchor_kind = IMAGE_ANCHOR_CELL;
+    ref->smooth_scroll_region = 0;
+    ref->retained = full_image;
+    ref->requested_x_offset = g->cell_x_offset;
+    ref->requested_y_offset = g->cell_y_offset;
+    ref->cell_x_offset = MIN(ref->requested_x_offset, cell.width - 1);
+    ref->cell_y_offset = MIN(ref->requested_y_offset, cell.height - 1);
     ref->num_cols = g->num_cells;
     ref->num_rows = g->num_lines;
     if (img->client_id) ref->client_id = g->placement_id;
@@ -1592,18 +1653,21 @@ handle_put_command(GraphicsManager *self, const GraphicsCommand *g, Cursor *c, b
     ref->is_virtual_ref = false;
     if (g->unicode_placement) {
         ref->is_virtual_ref = true;
+        ref->virtual_origin_valid = false;
+        self->has_virtual_placements = true;
         ref->start_row = ref->start_column = 0;
     }
     if (ref->parent.img) {
         if (!has_good_ancestry(self, ref)) {
-            remove_ref(img, ref);
+            remove_ref(self, img, ref);
             return g->id;
         }
+        self->has_relative_placements = true;
     } else {
         // Move the cursor, the screen will take care of ensuring it is in bounds
         if (g->cursor_movement != 1 && !g->unicode_placement) {
-            c->x += ref->effective_num_cols;
-            if (ref->effective_num_rows) c->y += ref->effective_num_rows - 1;
+            c->x += MIN(ref->effective_num_cols, UINT32_MAX - c->x);
+            if (ref->effective_num_rows) c->y += MIN(ref->effective_num_rows - 1, UINT32_MAX - c->y);
         }
     }
     return img->client_id;
@@ -1618,36 +1682,20 @@ gpu_data_for_image(ImageRenderData *ans, float left, float top, float right, flo
     ans->group_count = 1;
 }
 
-static bool
-resolve_cell_ref(const Image *img, id_type virt_ref_id, int32_t *start_row, int32_t *start_column) {
-    *start_row = 0;
-    *start_column = 0;
-    bool found = false;
-    iter_refs((Image *)img) {
-        ImageRef *ref = i.data->val;
-        if (ref->virtual_ref_id == virt_ref_id) {
-            if (!found || ref->start_row < *start_row) *start_row = ref->start_row;
-            if (!found || ref->start_column < *start_column) *start_column = ref->start_column;
-            found = true;
-        }
-    }
-    return found;
-}
-
 // The placement at the root of the chain of parents of an image, which
 // decides whether it moves with a smooth scroll region
 typedef struct RootPlacement {
-    int32_t start_row, start_column, num_rows, num_cols;
+    int64_t start_row, start_column;
     uint32_t smooth_scroll_region;
+    const ImageRef *ref;
 } RootPlacement;
 
 static bool
-resolve_parent_offset(
-    const GraphicsManager *self, const ImageRef *ref, int32_t *start_row, int32_t *start_column, bool *has_virtual_ancestor, RootPlacement *root) {
+resolve_placement(
+    const GraphicsManager *self, const ImageRef *ref, int64_t *start_row, int64_t *start_column, RootPlacement *root) {
     *start_row = 0;
     *start_column = 0;
-    *has_virtual_ancestor = false;
-    int32_t x = 0, y = 0;
+    int64_t x = 0, y = 0;
     unsigned depth = 0;
     ImageRef cell_ref = {0};
     while (ref->parent.img) {
@@ -1657,8 +1705,10 @@ resolve_parent_offset(
         ImageRef *parent = ref_by_internal_id(img, ref->parent.ref);
         if (!parent) return false;
         if (parent->is_virtual_ref) {
-            *has_virtual_ancestor = true;
-            if (!resolve_cell_ref(img, parent->internal_id, &cell_ref.start_row, &cell_ref.start_column)) return false;
+            if (!parent->virtual_origin_valid) return false;
+            cell_ref.start_row = parent->start_row;
+            cell_ref.start_column = parent->start_column;
+            cell_ref.smooth_scroll_region = parent->smooth_scroll_region;
             parent = &cell_ref;
         }
         x += ref->parent.offset.x;
@@ -1669,36 +1719,42 @@ resolve_parent_offset(
     *start_column = ref->start_column + x;
     // Images move with the smooth scroll region of their root ancestor. A
     // root displayed using Unicode placeholders is the placeholder cell.
-    *root = (RootPlacement){
-        .start_row = ref->start_row,
-        .start_column = ref->start_column,
-        .num_rows = MAX(1, (int32_t)ref->effective_num_rows),
-        .num_cols = MAX(1, (int32_t)ref->effective_num_cols),
-        .smooth_scroll_region = ref->smooth_scroll_region};
+    if (root) *root = (RootPlacement){
+        .start_row = ref->start_row, .start_column = ref->start_column,
+        .smooth_scroll_region = ref->smooth_scroll_region, .ref = ref == &cell_ref ? NULL : ref};
     return true;
 }
 
 static bool
 image_in_smooth_scroll_region(
-    int32_t start_row, int32_t start_column, int32_t num_rows, int32_t num_cols, bool horizontal, int32_t left, int32_t top, int32_t right, int32_t bottom) {
+    PlacementBounds bounds, bool horizontal, int32_t left, int32_t top, int32_t right, int32_t bottom) {
     // Whether an image that is not yet moving with a region moves with it: it
     // must be within the rectangle across the direction of scrolling and
     // intersect it along it. See docs/smooth-scrolling-protocol.rst
-    if (horizontal) return start_row >= top && start_row + num_rows <= bottom && start_column < right && start_column + num_cols > left;
-    return start_column >= left && start_column + num_cols <= right && start_row < bottom && start_row + num_rows > top;
+    if (horizontal) return bounds.top >= top && bounds.bottom <= bottom && bounds.left < right && bounds.right > left;
+    return bounds.left >= left && bounds.right <= right && bounds.top < bottom && bounds.bottom > top;
+}
+
+static PlacementBounds
+root_bounds_in_cells(const RootPlacement *root, CellPixelSize cell) {
+    if (root->ref) return bounds_in_cells(root->ref, root->start_row, root->start_column, cell);
+    return (PlacementBounds){
+        .left = root->start_column, .top = root->start_row, .right = root->start_column + 1, .bottom = root->start_row + 1,
+    };
 }
 
 static uint8_t
-layer_region_for_image(const ImageLayerRegion *regions, unsigned num_regions, const RootPlacement *p) {
+layer_region_for_image(const ImageLayerRegion *regions, unsigned num_regions, const RootPlacement *p, CellPixelSize cell) {
     // One plus the index of the region the image is drawn with, zero if none
     if (p->smooth_scroll_region) {
         for (unsigned k = 0; k < num_regions; k++)
             if (regions[k].id == p->smooth_scroll_region) return (uint8_t)(k + 1);
         return 0;
     }
+    const PlacementBounds bounds = root_bounds_in_cells(p, cell);
     for (unsigned k = 0; k < num_regions; k++) {
         const ImageLayerRegion *r = regions + k;
-        if (image_in_smooth_scroll_region(p->start_row, p->start_column, p->num_rows, p->num_cols, r->horizontal, r->left, r->top, r->right, r->bottom))
+        if (image_in_smooth_scroll_region(bounds, r->horizontal, r->left, r->top, r->right, r->bottom))
             return (uint8_t)(k + 1);
     }
     return 0;
@@ -1714,7 +1770,7 @@ grman_update_layers(
     float screen_top,
     float dx,
     float dy,
-    unsigned int num_cols,
+    unsigned int num_cols UNUSED,
     unsigned int num_rows,
     CellPixelSize cell,
     const ImageLayerRegion *regions,
@@ -1745,11 +1801,8 @@ grman_update_layers(
     self->num_of_indexed_refs = 0;
     self->num_of_smooth_scroll_refs = 0;
     ImageRect r;
-    float screen_width = dx * num_cols, screen_height = dy * num_rows;
     // NDC y increases downwards, see gpu/api.h
-    float screen_bottom = screen_top + screen_height;
-    float screen_width_px = num_cols * cell.width;
-    float screen_height_px = num_rows * cell.height;
+    float screen_bottom = screen_top + dy * num_rows;
     float y0 = screen_top + dy * ((float)scrolled_by + scroll_offset_lines);
 
     // Iterate over all visible refs and create render data
@@ -1757,7 +1810,7 @@ grman_update_layers(
 
     for (image_map_itr imgitr = vt_first(&self->images_by_internal_id); !vt_is_end(imgitr);) {
         Image *img = imgitr.data->val;
-        bool was_drawn = img->is_drawn, ref_removed = false;
+        bool was_drawn = img->is_drawn;
         img->is_drawn = false;
 
         for (ref_map_itr refitr = vt_first(&img->refs_by_internal_id); !vt_is_end(refitr);) {
@@ -1766,44 +1819,19 @@ grman_update_layers(
                 refitr = vt_next(refitr);
                 continue;
             }
-            int32_t start_row = ref->start_row, start_column = ref->start_column;
-            RootPlacement root = {
-                .start_row = start_row,
-                .start_column = start_column,
-                .num_rows = MAX(1, (int32_t)ref->effective_num_rows),
-                .num_cols = MAX(1, (int32_t)ref->effective_num_cols),
-                .smooth_scroll_region = ref->smooth_scroll_region};
-            if (ref->parent.img) {
-                bool has_virtual_ancestor;
-                if (!resolve_parent_offset(self, ref, &start_row, &start_column, &has_virtual_ancestor, &root)) {
-                    if (!has_virtual_ancestor) {
-                        refitr = remove_ref_itr(img, refitr);
-                        ref_removed = true;
-                    } else refitr = vt_next(refitr);
-                    continue;
-                }
+            int64_t start_row, start_column;
+            RootPlacement root;
+            if (!resolve_placement(self, ref, &start_row, &start_column, &root)) {
+                refitr = vt_next(refitr);
+                continue;
             }
-            r.top = y0 + start_row * dy + dy * (float)ref->cell_y_offset / (float)cell.height;
-            r.left = screen_left + start_column * dx + dx * (float)ref->cell_x_offset / (float)cell.width;
+            const PlacementBounds b = retained_bounds(ref, start_row, start_column, cell);
+            r.top = (float)(y0 + b.top / cell.height * dy);
+            r.bottom = (float)(y0 + b.bottom / cell.height * dy);
+            r.left = (float)(screen_left + b.left / cell.width * dx);
+            r.right = (float)(screen_left + b.right / cell.width * dx);
 
-            int32_t nr = ref->num_rows, nc = ref->num_cols;
-            if (nr) {
-                r.bottom = y0 + (start_row + nr) * dy;
-                if (nc) r.right = screen_left + (start_column + nc) * dx;
-                else {
-                    double height_px = (((double)r.bottom - r.top) / screen_height) * screen_height_px;
-                    double width_px = height_px * ref->src_width / (double)ref->src_height;
-                    r.right = r.left + (float)((width_px / screen_width_px) * screen_width);
-                }
-            } else {
-                if (nc) r.right = screen_left + (start_column + nc) * dx;
-                else r.right = r.left + screen_width * (float)ref->src_width / screen_width_px;
-                double width_px = (((double)r.right - r.left) / screen_width) * screen_width_px;
-                double height_px = width_px * ref->src_height / (double)ref->src_width;
-                r.bottom = r.top + (float)((height_px / screen_height_px) * screen_height);
-            }
-
-            const uint8_t region_idx = UNLIKELY(num_regions) ? layer_region_for_image(regions, num_regions, &root) : 0;
+            const uint8_t region_idx = UNLIKELY(num_regions) ? layer_region_for_image(regions, num_regions, &root, cell) : 0;
             if (region_idx) {
                 const ImageLayerRegion *lr = regions + region_idx - 1;
                 if (lr->horizontal) {
@@ -1827,7 +1855,10 @@ grman_update_layers(
             ImageRenderData *rd = self->render_data.item + self->render_data.count;
             zero_at_ptr(rd);
             rd->dest_rect = r;
-            rd->src_rect = ref->src_rect;
+            const PlacementBounds src = interpolate_bounds(
+                (PlacementBounds){.left = ref->src_rect.left, .top = ref->src_rect.top, .right = ref->src_rect.right, .bottom = ref->src_rect.bottom},
+                ref->retained);
+            rd->src_rect = (ImageRect){.left = (float)src.left, .top = (float)src.top, .right = (float)src.right, .bottom = (float)src.bottom};
             self->render_data.count++;
             rd->z_index = ref->z_index;
             rd->image_id = img->internal_id;
@@ -1838,17 +1869,12 @@ grman_update_layers(
             if (region_idx) self->num_of_smooth_scroll_refs++;
             if (img->indexed_px_sz) {
                 self->num_of_indexed_refs++;
-                // The rect is in normalized device co-ordinates, so allow for rounding errors
-                const float width_px = (r.right - r.left) / screen_width * screen_width_px;
-                const float height_px = (r.bottom - r.top) / screen_height * screen_height_px;
-                rd->is_unscaled = fabsf(width_px - ref->src_width) < 0.01f && fabsf(height_px - ref->src_height) < 0.01f;
+                const double src_width = (ref->retained.right - ref->retained.left) * ref->src_width;
+                const double src_height = (ref->retained.bottom - ref->retained.top) * ref->src_height;
+                rd->is_unscaled = fabs(b.right - b.left - src_width) < 0.01 && fabs(b.bottom - b.top - src_height) < 0.01;
             }
             img->is_drawn = true;
             refitr = vt_next(refitr);
-        }
-        if (ref_removed && !vt_size(&img->refs_by_internal_id)) {
-            imgitr = remove_image_itr(self, imgitr);
-            continue;
         }
         if (img->is_drawn && !was_drawn && img->animation_state != ANIMATION_STOPPED && img->extra_framecnt && img->animation_duration) {
             self->has_images_needing_animation = true;
@@ -2581,17 +2607,55 @@ handle_compose_command(GraphicsManager *self, bool *is_dirty, const GraphicsComm
 // Image lifetime/scrolling {{{
 
 static ref_map_itr
-remove_ref_itr(Image *img, ref_map_itr x) {
+remove_ref_itr(GraphicsManager *self, Image *img, ref_map_itr x) {
+    if (!is_cell_image(x.data->val)) self->ancestry_dirty = true;
     free(x.data->val);
+    set_layers_dirty(self);
     return vt_erase_itr(&img->refs_by_internal_id, x);
 }
 
 
 static void
-remove_ref(Image *img, ImageRef *ref) {
+remove_ref(GraphicsManager *self, Image *img, ImageRef *ref) {
     ref_map_itr i = vt_get(&img->refs_by_internal_id, ref->internal_id);
     if (vt_is_end(i)) return;
-    remove_ref_itr(img, i);
+    remove_ref_itr(self, img, i);
+}
+
+static bool
+has_missing_ancestor(const GraphicsManager *self, const ImageRef *ref) {
+    unsigned depth = 0;
+    while (ref->parent.img) {
+        if (depth++ >= PARENT_DEPTH_LIMIT) return true;
+        const Image *img = img_by_internal_id(self, ref->parent.img);
+        ref = img ? ref_by_internal_id(img, ref->parent.ref) : NULL;
+        if (!ref) return true;
+    }
+    return false;
+}
+
+static void
+remove_orphaned_placements(GraphicsManager *self) {
+    if (self->ancestry_dirty && self->has_relative_placements) {
+        self->has_relative_placements = false;
+        for (image_map_itr ii = vt_first(&self->images_by_internal_id); !vt_is_end(ii);) {
+            Image *img = ii.data->val;
+            bool removed = false;
+            for (ref_map_itr ri = vt_first(&img->refs_by_internal_id); !vt_is_end(ri);) {
+                const ImageRef *ref = ri.data->val;
+                if (ref->parent.img && has_missing_ancestor(self, ref)) {
+                    ri = remove_ref_itr(self, img, ri);
+                    removed = true;
+                } else {
+                    self->has_relative_placements |= ref->parent.img != 0;
+                    ri = vt_next(ri);
+                }
+            }
+            if (removed && !vt_size(&img->refs_by_internal_id)) ii = remove_image_itr(self, ii);
+            else ii = vt_next(ii);
+        }
+    }
+    self->ancestry_dirty = false;
 }
 
 static void
@@ -2609,8 +2673,7 @@ filter_refs(
         for (ref_map_itr ri = vt_first(&img->refs_by_internal_id); !vt_is_end(ri);) {
             ImageRef *ref = ri.data->val;
             if (filter_func(ref, img, data, cell)) {
-                ri = remove_ref_itr(img, ri);
-                set_layers_dirty(self);
+                ri = remove_ref_itr(self, img, ri);
                 matched = true;
             } else ri = vt_next(ri);
         }
@@ -2618,6 +2681,7 @@ filter_refs(
         else ii = vt_next(ii);
         if (only_first_image && matched) break;
     }
+    remove_orphaned_placements(self);
 }
 
 
@@ -2627,7 +2691,7 @@ modify_refs(GraphicsManager *self, const void *data, bool (*filter_func)(ImageRe
         Image *img = ii.data->val;
         for (ref_map_itr ri = vt_first(&img->refs_by_internal_id); !vt_is_end(ri);) {
             ImageRef *ref = ri.data->val;
-            if (filter_func(ref, img, data, cell)) ri = remove_ref_itr(img, ri);
+            if (filter_func(ref, img, data, cell)) ri = remove_ref_itr(self, img, ri);
             else ri = vt_next(ri);
         }
         if (!vt_size(&img->refs_by_internal_id) && img->client_id == 0 && img->client_number == 0) {
@@ -2636,183 +2700,153 @@ modify_refs(GraphicsManager *self, const void *data, bool (*filter_func)(ImageRe
             ii = remove_image_itr(self, ii);
         } else ii = vt_next(ii);
     }
+    remove_orphaned_placements(self);
 }
 
 
+static int32_t
+clamp_grid_position(int64_t pos) {
+    return (int32_t)MAX(INT32_MIN, MIN(INT32_MAX, pos));
+}
+
+static double
+clip_fraction(double edge, double start, double end) {
+    return MAX(0., MIN(1., (edge - start) / (end - start)));
+}
+
 static bool
-scroll_filter_func(ImageRef *ref, Image UNUSED *img, const void *data, CellPixelSize cell UNUSED) {
-    if (ref->is_virtual_ref) return false;
-    ScrollData *d = (ScrollData *)data;
-    // A reverse scroll that does not pull lines back from the history leaves the history in place
-    if (d->amt > 0 && !d->scroll_history && ref->start_row + (int32_t)ref->effective_num_rows <= 0) return false;
-    ref->start_row += d->amt;
-    // A cell image is tied to the placeholders on its line, which are lost when
-    // the line is scrolled off the bottom, so the ref must not come back on a
-    // later forward scroll.
+clip_ref_to_grid(ImageRef *ref, int64_t row, int64_t column, CellPixelSize cell,
+                 bool horizontal, int64_t first, int64_t end, bool clip_before, bool clip_after) {
+    const PlacementBounds b = placement_bounds(ref, row, column, cell);
+    if (b.left >= b.right || b.top >= b.bottom) return true;
+    const double start_px = horizontal ? b.left : b.top, end_px = horizontal ? b.right : b.bottom;
+    const uint32_t cell_size = horizontal ? cell.width : cell.height;
+    double *before = horizontal ? &ref->retained.left : &ref->retained.top;
+    double *after = horizontal ? &ref->retained.right : &ref->retained.bottom;
+    if (clip_before) {
+        const double fraction = clip_fraction(first * (double)cell_size, start_px, end_px);
+        if (fraction > *before) {
+            *before = fraction;
+            if (!ref->parent.img) {
+                if (horizontal) ref->rewrap_column_offset = clamp_grid_position(column - first);
+                else ref->rewrap_row_offset = clamp_grid_position(row - first);
+                ref->rewrap_anchor_kind = IMAGE_ANCHOR_CELL;
+            }
+        }
+    }
+    if (clip_after) {
+        const double fraction = clip_fraction(end * (double)cell_size, start_px, end_px);
+        *after = MIN(*after, fraction);
+    }
+    return *before >= *after;
+}
+
+static bool
+selected_ref(const ImageRef *ref, Image UNUSED *img, const void UNUSED *data, CellPixelSize UNUSED cell) {
+    return ref->selected;
+}
+
+static bool
+scroll_filter_func(ImageRef *ref, Image UNUSED *img, const void *data, CellPixelSize cell) {
+    if (ref->is_virtual_ref || ref->parent.img) return false;
+    const ScrollData *d = data;
+    const PlacementBounds b = retained_bounds(ref, ref->start_row, ref->start_column, cell);
+    if (d->amt > 0 && !d->scroll_history && b.bottom <= 0) return false;
+    ref->start_row = clamp_grid_position((int64_t)ref->start_row + d->amt);
     if (is_cell_image(ref) && ref->start_row > (int32_t)d->margin_bottom) return true;
-    return ref->start_row + (int32_t)ref->effective_num_rows <= d->limit;
+    if (d->limit == INT32_MIN) return false;
+    return clip_ref_to_grid(ref, ref->start_row, ref->start_column, cell, false, d->limit, 0, true, false);
 }
 
 static bool
-ref_within_region(const ImageRef *ref, index_type margin_top, index_type margin_bottom) {
-    return ref->start_row >= (int32_t)margin_top && ref->start_row + (int32_t)ref->effective_num_rows - 1 <= (int32_t)margin_bottom;
+ref_within_region(const ImageRef *ref, int32_t margin_top, int32_t margin_bottom) {
+    return ref->start_row >= (int64_t)margin_top && (int64_t)ref->start_row + ref->effective_num_rows <= (int64_t)margin_bottom + 1;
 }
 
 static bool
-ref_outside_region(const ImageRef *ref, index_type margin_top, index_type margin_bottom) {
-    return ref->start_row + (int32_t)ref->effective_num_rows <= (int32_t)margin_top || ref->start_row > (int32_t)margin_bottom;
-}
-
-static float
-src_pixels_per_screen_pixel(const ImageRef *ref, CellPixelSize cell) {
-    // The vertical scale factor mapping pixels in the destination rectangle on
-    // the screen to pixels in the source rectangle. Must match the dest rect
-    // calculation used for rendering in grman_update_layers().
-    float dest_height_px;
-    if (ref->num_rows) dest_height_px = (float)(ref->num_rows * cell.height) - (float)ref->cell_y_offset;
-    else if (ref->num_cols && ref->src_width > 0) {
-        float dest_width_px = (float)(ref->num_cols * cell.width) - (float)ref->cell_x_offset;
-        dest_height_px = dest_width_px * ref->src_height / ref->src_width;
-    } else return 1.f; // rendered at native size
-    return dest_height_px > 0 ? ref->src_height / dest_height_px : 1.f;
+root_within_margins(const ImageRef *ref, int64_t row, int64_t column, const ScrollData *d, CellPixelSize cell) {
+    const PlacementBounds b = retained_bounds(ref, row, column, cell);
+    return b.top >= (double)d->margin_top * cell.height && b.bottom <= ((double)d->margin_bottom + 1) * cell.height;
 }
 
 static bool
-clip_ref_to_rows(ImageRef *ref, Image *img, int32_t top, int32_t bottom, bool clip_top, bool clip_bottom, CellPixelSize cell) {
-    // Clip the image to the rows [top, bottom], only at the top or bottom as
-    // specified. Returns true if nothing of the image is left.
-    if ((clip_top && ref->start_row + (int32_t)ref->effective_num_rows <= top) || (clip_bottom && ref->start_row > bottom)) return true;
-    uint32_t clipped_rows;
-    float clip_amt;
-    const float scale = src_pixels_per_screen_pixel(ref, cell);
-    if (clip_top && ref->start_row < top) {
-        // image moved up
-        clipped_rows = top - ref->start_row;
-        clip_amt = scale * (float)(cell.height * clipped_rows - ref->cell_y_offset);
-        if (ref->src_height <= clip_amt) return true;
-        ref->src_y += clip_amt;
-        ref->src_height -= clip_amt;
-        ref->effective_num_rows -= clipped_rows;
-        if (ref->num_rows) ref->num_rows -= clipped_rows;
-        ref->cell_y_offset = 0;
-        update_src_rect(ref, img);
-        ref->start_row += clipped_rows;
+scroll_filter_margins_func(ImageRef *ref, Image UNUSED *img, const void *data, CellPixelSize cell) {
+    if (ref->is_virtual_ref || ref->parent.img) return false;
+    const ScrollData *d = data;
+    if (d->scroll_history && retained_bounds(ref, ref->start_row, ref->start_column, cell).bottom <= 0) {
+        ref->start_row = clamp_grid_position((int64_t)ref->start_row + d->amt);
+        return clip_ref_to_grid(ref, ref->start_row, ref->start_column, cell, false, d->limit, 0, true, false);
     }
-    if (clip_bottom && ref->start_row + (int32_t)ref->effective_num_rows - 1 > bottom) {
-        // image moved down
-        clipped_rows = ref->start_row + ref->effective_num_rows - 1 - bottom;
-        // the last row may be only partially covered by the image,
-        // so calculate the clip amount from the height that remains visible
-        float visible_height_px = (float)(cell.height * (ref->effective_num_rows - clipped_rows)) - (float)ref->cell_y_offset;
-        float new_src_height = scale * visible_height_px;
-        if (new_src_height <= 0) return true;
-        clip_amt = ref->src_height - new_src_height;
-        if (clip_amt > 0) ref->src_height -= clip_amt;
-        ref->effective_num_rows -= clipped_rows;
-        if (ref->num_rows) ref->num_rows -= clipped_rows;
-        update_src_rect(ref, img);
-    }
-    return false;
-}
-
-static bool
-scroll_filter_margins_func(ImageRef *ref, Image *img, const void *data, CellPixelSize cell) {
-    if (ref->is_virtual_ref) return false;
-    ScrollData *d = (ScrollData *)data;
-    // Lines scrolled out of a region at the top of the screen still enter the history and
-    // lines popped from the history move it down, so a cell image whose line is in the
-    // history moves with it.
-    if (d->scroll_history && is_cell_image(ref) && ref->start_row + (int32_t)ref->effective_num_rows <= 0) {
-        ref->start_row += d->amt;
-        return ref->start_row + (int32_t)ref->effective_num_rows <= d->limit;
-    }
-    if (ref_within_region(ref, d->margin_top, d->margin_bottom)) {
-        ref->start_row += d->amt;
-        if (ref_outside_region(ref, d->margin_top, d->margin_bottom)) return true;
-        // Clip the image if scrolling has resulted in part of it being outside the page area
-        if (clip_ref_to_rows(ref, img, d->margin_top, d->margin_bottom, true, true, cell)) return true;
-        return ref_outside_region(ref, d->margin_top, d->margin_bottom);
-    }
-    return false;
+    if (!root_within_margins(ref, ref->start_row, ref->start_column, d, cell)) return false;
+    ref->start_row = clamp_grid_position((int64_t)ref->start_row + d->amt);
+    return clip_ref_to_grid(ref, ref->start_row, ref->start_column, cell, false, d->margin_top, (int64_t)d->margin_bottom + 1, true, true);
 }
 
 void
 grman_scroll_images(GraphicsManager *self, const ScrollData *data, CellPixelSize cell) {
+    if (!vt_size(&self->images_by_internal_id)) return;
+    set_layers_dirty(self);
+    if (data->has_margins && self->has_relative_placements) {
+        // Resolve children against the roots' positions before any root moves.
+        bool removed = false;
+        iter_images(self) {
+            Image *img = i.data->val;
+            iter_refs(img) {
+                ImageRef *ref = i.data->val;
+                ref->selected = false;
+                if (!ref->parent.img) continue;
+                RootPlacement root;
+                int64_t row, column;
+                if (resolve_placement(self, ref, &row, &column, &root) && root.ref &&
+                        root_within_margins(root.ref, root.start_row, root.start_column, data, cell)) {
+                    ref->selected = clip_ref_to_grid(
+                        ref, row + data->amt, column, cell, false, data->margin_top, (int64_t)data->margin_bottom + 1, true, true);
+                    removed |= ref->selected;
+                }
+            }
+        }
+        if (removed) filter_refs(self, NULL, false, selected_ref, cell, false, true);
+    }
+    modify_refs(self, data, data->has_margins ? scroll_filter_margins_func : scroll_filter_func, cell);
+}
+
+static bool
+trim_history_filter(ImageRef *ref, Image UNUSED *img, const void *data, CellPixelSize cell) {
+    if (ref->is_virtual_ref || ref->parent.img) return false;
+    const int64_t oldest = *(const int64_t *)data;
+    return clip_ref_to_grid(ref, ref->start_row, ref->start_column, cell, false, oldest, 0, true, false);
+}
+
+void
+grman_trim_history(GraphicsManager *self, int64_t oldest_row, CellPixelSize cell) {
     if (vt_size(&self->images_by_internal_id)) {
         set_layers_dirty(self);
-        modify_refs(self, data, data->has_margins ? scroll_filter_margins_func : scroll_filter_func, cell);
+        modify_refs(self, &oldest_row, trim_history_filter, cell);
     }
-}
-
-static float
-src_pixels_per_screen_pixel_x(const ImageRef *ref, CellPixelSize cell) {
-    // The horizontal scale factor mapping pixels in the destination rectangle
-    // on the screen to pixels in the source rectangle. Must match the dest
-    // rect calculation used for rendering in grman_update_layers().
-    float dest_width_px;
-    if (ref->num_cols) dest_width_px = (float)(ref->num_cols * cell.width) - (float)ref->cell_x_offset;
-    else if (ref->num_rows && ref->src_height > 0) {
-        float dest_height_px = (float)(ref->num_rows * cell.height) - (float)ref->cell_y_offset;
-        dest_width_px = dest_height_px * ref->src_width / ref->src_height;
-    } else return 1.f; // rendered at native size
-    return dest_width_px > 0 ? ref->src_width / dest_width_px : 1.f;
 }
 
 static bool
-clip_ref_to_columns(ImageRef *ref, Image *img, int32_t left, int32_t right, bool clip_left, bool clip_right, CellPixelSize cell) {
-    // Clip the image to the columns [left, right], only on the left or right
-    // as specified. Returns true if nothing of the image is left.
-    if ((clip_left && ref->start_column + (int32_t)ref->effective_num_cols <= left) || (clip_right && ref->start_column > right)) return true;
-    const float scale = src_pixels_per_screen_pixel_x(ref, cell);
-    if (clip_left && ref->start_column < left) {
-        const uint32_t clipped_cols = left - ref->start_column;
-        const float clip_amt = scale * (float)(cell.width * clipped_cols - ref->cell_x_offset);
-        if (ref->src_width <= clip_amt) return true;
-        ref->src_x += clip_amt;
-        ref->src_width -= clip_amt;
-        ref->effective_num_cols -= clipped_cols;
-        if (ref->num_cols) ref->num_cols -= clipped_cols;
-        ref->cell_x_offset = 0;
-        update_src_rect(ref, img);
-        ref->start_column += clipped_cols;
-    }
-    if (clip_right && ref->start_column + (int32_t)ref->effective_num_cols - 1 > right) {
-        const uint32_t clipped_cols = ref->start_column + ref->effective_num_cols - 1 - right;
-        // the last column may be only partially covered by the image, so
-        // calculate the clip amount from the width that remains visible
-        const float visible_width_px = (float)(cell.width * (ref->effective_num_cols - clipped_cols)) - (float)ref->cell_x_offset;
-        const float new_src_width = scale * visible_width_px;
-        if (new_src_width <= 0) return true;
-        if (new_src_width < ref->src_width) ref->src_width = new_src_width;
-        ref->effective_num_cols -= clipped_cols;
-        if (ref->num_cols) ref->num_cols -= clipped_cols;
-        update_src_rect(ref, img);
-    }
-    return false;
-}
-
-static bool
-smooth_scroll_filter_func(ImageRef *ref, Image UNUSED *img, const void *data, CellPixelSize cell UNUSED) {
+smooth_scroll_filter_func(ImageRef *ref, Image UNUSED *img, const void *data, CellPixelSize cell) {
     // Images are positioned relative to their parent, so move only images without one
     if (ref->is_virtual_ref || ref->parent.img) return false;
     const SmoothScrollImageData *d = data;
-    const int32_t rows = (int32_t)ref->effective_num_rows, cols = (int32_t)ref->effective_num_cols;
     if (ref->smooth_scroll_region != d->region_id) {
         if (ref->smooth_scroll_region) return false; // moving with another region
+        const PlacementBounds bounds = bounds_in_cells(ref, ref->start_row, ref->start_column, cell);
         if (d->uses_history) {
             // The scrollback is the overflow buffer above the full width
             // rectangle and moves with its rows, as do the images in it
-            if (ref->start_row >= d->bottom) return false;
-        } else if (!image_in_smooth_scroll_region(
-                       ref->start_row, ref->start_column, MAX(1, rows), MAX(1, cols), d->horizontal, d->left, d->top, d->right, d->bottom))
+            if (bounds.top >= d->bottom) return false;
+        } else if (!image_in_smooth_scroll_region(bounds, d->horizontal, d->left, d->top, d->right, d->bottom))
             return false;
     }
     int32_t *pos = d->horizontal ? &ref->start_column : &ref->start_row;
-    *pos += d->amt;
-    const int32_t limit = *pos + (d->horizontal ? cols : rows);
-    if (*pos >= d->after_limit) return true;
+    *pos = clamp_grid_position((int64_t)*pos + d->amt);
+    const PlacementBounds b = bounds_in_cells(ref, ref->start_row, ref->start_column, cell);
+    const double limit = d->horizontal ? b.right : b.bottom;
+    if ((d->horizontal ? b.left : b.top) >= d->after_limit) return true;
     if (d->uses_history) {
-        if (limit <= d->history_limit) return true;
+        if (clip_ref_to_grid(ref, ref->start_row, ref->start_column, cell, false, d->history_limit, 0, true, false)) return true;
         // Images in the scrollback that are not next to the rectangle are no longer drawn with it
         ref->smooth_scroll_region = limit > d->before_limit ? d->region_id : 0;
         return false;
@@ -2837,27 +2871,17 @@ typedef struct SmoothScrollReleaseData {
 } SmoothScrollReleaseData;
 
 static bool
-smooth_scroll_release_filter_func(ImageRef *ref, Image *img, const void *data, CellPixelSize cell) {
-    const SmoothScrollReleaseData *d = data;
-    if (ref->smooth_scroll_region != d->region_id) {
-        // Images that have not moved yet also move with the region when they
-        // are in its rectangle, see layer_region_for_image()
-        if (ref->smooth_scroll_region || ref->is_virtual_ref || ref->parent.img) return false;
-        if (!image_in_smooth_scroll_region(
-                ref->start_row,
-                ref->start_column,
-                MAX(1, (int32_t)ref->effective_num_rows),
-                MAX(1, (int32_t)ref->effective_num_cols),
-                d->horizontal,
-                d->left,
-                d->top,
-                d->right,
-                d->bottom))
-            return false;
-    }
+root_in_released_region(const RootPlacement *root, const SmoothScrollReleaseData *d, CellPixelSize cell) {
+    if (root->smooth_scroll_region) return root->smooth_scroll_region == d->region_id;
+    return image_in_smooth_scroll_region(
+        root_bounds_in_cells(root, cell), d->horizontal, d->left, d->top, d->right, d->bottom);
+}
+
+static bool
+clip_released_ref(ImageRef *ref, int64_t row, int64_t column, const SmoothScrollReleaseData *d, CellPixelSize cell) {
     ref->smooth_scroll_region = 0;
-    if (d->horizontal) return clip_ref_to_columns(ref, img, d->left, d->right - 1, d->clip_before, true, cell);
-    return clip_ref_to_rows(ref, img, d->top, d->bottom - 1, d->clip_before, true, cell);
+    return clip_ref_to_grid(ref, row, column, cell, d->horizontal, d->horizontal ? d->left : d->top,
+                            d->horizontal ? d->right : d->bottom, d->clip_before, true);
 }
 
 void
@@ -2877,7 +2901,27 @@ grman_smooth_scroll_release_images(
         set_layers_dirty(self);
         const SmoothScrollReleaseData d = {
             .region_id = region_id, .left = left, .top = top, .right = right, .bottom = bottom, .horizontal = horizontal, .clip_before = clip_before};
-        modify_refs(self, &d, smooth_scroll_release_filter_func, cell);
+        // Find the root region before any placement is cropped or removed.
+        iter_images(self) {
+            Image *img = i.data->val;
+            iter_refs(img) {
+                ImageRef *ref = i.data->val;
+                RootPlacement root;
+                int64_t row, column;
+                ref->selected = !ref->is_virtual_ref && resolve_placement(self, ref, &row, &column, &root) &&
+                    root_in_released_region(&root, &d, cell);
+            }
+        }
+        iter_images(self) {
+            Image *img = i.data->val;
+            iter_refs(img) {
+                ImageRef *ref = i.data->val;
+                int64_t row, column;
+                ref->selected = ref->selected && resolve_placement(self, ref, &row, &column, NULL) &&
+                    clip_released_ref(ref, row, column, &d, cell);
+            }
+        }
+        filter_refs(self, NULL, false, selected_ref, cell, false, true);
     }
 }
 
@@ -2975,26 +3019,55 @@ grman_remove_all_cell_images(GraphicsManager *self) {
 
 
 static bool
-clear_filter_func(const ImageRef *ref, Image UNUSED *img, const void UNUSED *data, CellPixelSize cell UNUSED) {
-    if (ref->is_virtual_ref) return false;
-    return ref->start_row + (int32_t)ref->effective_num_rows > 0;
+clear_all_filter_func(const ImageRef *ref, Image UNUSED *img, const void UNUSED *data, CellPixelSize UNUSED cell) {
+    return !ref->is_virtual_ref;
 }
 
 static bool
-clear_filter_func_noncell(const ImageRef *ref, Image UNUSED *img, const void UNUSED *data, CellPixelSize cell UNUSED) {
-    if (ref->is_virtual_ref || is_cell_image(ref)) return false;
-    return ref->start_row + (int32_t)ref->effective_num_rows > 0;
+is_selected_by_position(const GraphicsManager *self, const ImageRef *ref, const GraphicsCommand *g, CellPixelSize cell,
+                        unsigned columns, unsigned lines) {
+    if (ref->is_virtual_ref) return false;
+    const bool clear_page = g == NULL;
+    if (!clear_page && is_cell_image(ref)) return false;
+    int64_t row, column;
+    if (!resolve_placement(self, ref, &row, &column, NULL)) return clear_page;
+    const PlacementBounds b = retained_bounds(ref, row, column, cell);
+    if (clear_page) return b.bottom > 0;
+    switch (g->delete_action | 0x20) {
+        case 'a':
+            return b.left < (double)columns * cell.width && b.right > 0 &&
+                   b.top < (double)lines * cell.height && b.bottom > 0;
+        case 'q':
+            if (ref->z_index != g->z_index) return false;
+            /* fallthrough */
+        case 'p':
+            return b.left < (double)g->x_offset * cell.width && b.right > ((double)g->x_offset - 1) * cell.width &&
+                   b.top < (double)g->y_offset * cell.height && b.bottom > ((double)g->y_offset - 1) * cell.height;
+        case 'x':
+            return b.left < (double)g->x_offset * cell.width && b.right > ((double)g->x_offset - 1) * cell.width;
+        case 'y':
+            return b.top < (double)g->y_offset * cell.height && b.bottom > ((double)g->y_offset - 1) * cell.height;
+    }
+    return false;
 }
 
-static bool
-clear_all_filter_func(const ImageRef *ref UNUSED, Image UNUSED *img, const void UNUSED *data, CellPixelSize cell UNUSED) {
-    if (ref->is_virtual_ref) return false;
-    return true;
+static void
+delete_by_position(GraphicsManager *self, const GraphicsCommand *g, CellPixelSize cell, unsigned columns, unsigned lines, bool free_images) {
+    // A child and its parent can both match the same command.
+    iter_images(self) {
+        Image *img = i.data->val;
+        iter_refs(img) {
+            ImageRef *ref = i.data->val;
+            ref->selected = is_selected_by_position(self, ref, g, cell, columns, lines);
+        }
+    }
+    filter_refs(self, NULL, free_images, selected_ref, cell, false, g != NULL);
 }
 
 void
 grman_clear(GraphicsManager *self, bool all, CellPixelSize cell) {
-    filter_refs(self, NULL, true, all ? clear_all_filter_func : clear_filter_func, cell, false, false);
+    if (all) filter_refs(self, NULL, true, clear_all_filter_func, cell, false, false);
+    else delete_by_position(self, NULL, cell, 0, 0, true);
 }
 
 static bool
@@ -3012,20 +3085,6 @@ id_range_filter_func(const ImageRef *ref UNUSED, Image *img, const void *data, C
 
 
 static bool
-x_filter_func(const ImageRef *ref, Image UNUSED *img, const void *data, CellPixelSize cell UNUSED) {
-    if (ref->is_virtual_ref || is_cell_image(ref)) return false;
-    const GraphicsCommand *g = data;
-    return ref->start_column <= (int32_t)g->x_offset - 1 && ((int32_t)g->x_offset - 1) < ((int32_t)(ref->start_column + ref->effective_num_cols));
-}
-
-static bool
-y_filter_func(const ImageRef *ref, Image UNUSED *img, const void *data, CellPixelSize cell UNUSED) {
-    if (ref->is_virtual_ref || is_cell_image(ref)) return false;
-    const GraphicsCommand *g = data;
-    return ref->start_row <= (int32_t)g->y_offset - 1 && ((int32_t)g->y_offset - 1) < ((int32_t)(ref->start_row + ref->effective_num_rows));
-}
-
-static bool
 z_filter_func(const ImageRef *ref, Image UNUSED *img, const void *data, CellPixelSize cell UNUSED) {
     if (ref->is_virtual_ref || is_cell_image(ref)) return false;
     const GraphicsCommand *g = data;
@@ -3033,23 +3092,10 @@ z_filter_func(const ImageRef *ref, Image UNUSED *img, const void *data, CellPixe
 }
 
 
-static bool
-point_filter_func(const ImageRef *ref, Image *img, const void *data, CellPixelSize cell) {
-    if (ref->is_virtual_ref || is_cell_image(ref)) return false;
-    return x_filter_func(ref, img, data, cell) && y_filter_func(ref, img, data, cell);
-}
-
-static bool
-point3d_filter_func(const ImageRef *ref, Image *img, const void *data, CellPixelSize cell) {
-    if (ref->is_virtual_ref || is_cell_image(ref)) return false;
-    return z_filter_func(ref, img, data, cell) && point_filter_func(ref, img, data, cell);
-}
-
-
 static void
-handle_delete_command(GraphicsManager *self, const GraphicsCommand *g, Cursor *c, bool *is_dirty, CellPixelSize cell) {
+handle_delete_command(GraphicsManager *self, const GraphicsCommand *g, Cursor *c, bool *is_dirty, CellPixelSize cell,
+                      unsigned columns, unsigned lines) {
     if (self->currently_loading.loading_for.image_id) free_load_data(&self->currently_loading);
-    GraphicsCommand d;
     if (!g->placement_id) {
         // special case freeing of images with no refs by id or number as
         // filter_refs doesnt handle this
@@ -3081,20 +3127,28 @@ handle_delete_command(GraphicsManager *self, const GraphicsCommand *g, Cursor *c
     case l:                 \
     case u: I(u, data, func)
 #define G(l, u, func) D(l, u, g, func)
+        G('i', 'I', id_filter_func);
+        G('r', 'R', id_range_filter_func);
+        G('z', 'Z', z_filter_func);
         case 0:
-            D('a', 'A', NULL, clear_filter_func_noncell);
-            G('i', 'I', id_filter_func);
-            G('r', 'R', id_range_filter_func);
-            G('p', 'P', point_filter_func);
-            G('q', 'Q', point3d_filter_func);
-            G('x', 'X', x_filter_func);
-            G('y', 'Y', y_filter_func);
-            G('z', 'Z', z_filter_func);
+        case 'a': case 'A':
+        case 'p': case 'P':
+        case 'q': case 'Q':
+        case 'x': case 'X':
+        case 'y': case 'Y':
         case 'c':
-        case 'C':
-            d.x_offset = c->x + 1;
-            d.y_offset = c->y + 1;
-            I('C', &d, point_filter_func);
+        case 'C': {
+            GraphicsCommand d = *g;
+            if (!d.delete_action) d.delete_action = 'a';
+            if ((d.delete_action | 0x20) == 'c') {
+                d.delete_action = (d.delete_action == 'C') ? 'P' : 'p';
+                d.x_offset = MIN(c->x, columns - 1) + 1;
+                d.y_offset = MIN(c->y, lines - 1) + 1;
+            }
+            delete_by_position(self, &d, cell, columns, lines, d.delete_action < 'a');
+            *is_dirty = true;
+            break;
+        }
         case 'n':
         case 'N': {
             Image *img = img_by_client_number(self, g->image_number);
@@ -3102,8 +3156,7 @@ handle_delete_command(GraphicsManager *self, const GraphicsCommand *g, Cursor *c
                 for (ref_map_itr ri = vt_first(&img->refs_by_internal_id); !vt_is_end(ri);) {
                     ImageRef *ref = ri.data->val;
                     if (!g->placement_id || g->placement_id == ref->client_id) {
-                        ri = remove_ref_itr(img, ri);
-                        set_layers_dirty(self);
+                        ri = remove_ref_itr(self, img, ri);
                     } else ri = vt_next(ri);
                 }
                 if (!vt_size(&img->refs_by_internal_id) && (g->delete_action == 'N' || img->client_id == 0)) remove_image(self, img);
@@ -3129,29 +3182,72 @@ end:
 
 // }}}
 
-void
-grman_resize(
-    GraphicsManager *self,
-    index_type old_lines UNUSED,
-    index_type lines UNUSED,
-    index_type old_columns,
-    index_type columns,
-    index_type num_content_lines_before,
-    index_type num_content_lines_after) {
-    ImageRef *ref;
-    Image *img;
-    set_layers_dirty(self);
-    if (columns == old_columns && num_content_lines_before > num_content_lines_after) {
-        const unsigned int vertical_shrink_size = num_content_lines_before - num_content_lines_after;
-        iter_images(self) {
-            img = i.data->val;
-            iter_refs(img) {
-                ref = i.data->val;
-                if (ref->is_virtual_ref || is_cell_image(ref)) continue;
-                ref->start_row -= vertical_shrink_size;
-            }
+bool
+grman_collect_image_positions(GraphicsManager *self, TrackImagePosition **positions, size_t *count) {
+    size_t n = 0;
+    iter_images(self) {
+        Image *img = i.data->val;
+        iter_refs(img) {
+            const ImageRef *ref = i.data->val;
+            if (!ref->is_virtual_ref && !is_cell_image(ref) && !ref->parent.img) n++;
         }
     }
+    if (!n) return true;
+    TrackImagePosition *items = calloc(n, sizeof(*items));
+    if (!items) {
+        PyErr_NoMemory();
+        return false;
+    }
+    TrackImagePosition *p = items;
+    iter_images(self) {
+        Image *img = i.data->val;
+        iter_refs(img) {
+            ImageRef *ref = i.data->val;
+            if (ref->is_virtual_ref || is_cell_image(ref) || ref->parent.img) continue;
+            *p++ = (TrackImagePosition){
+                .column = &ref->start_column, .row = &ref->start_row, .column_offset = &ref->rewrap_column_offset,
+                .anchor_kind = &ref->rewrap_anchor_kind,
+                .source_row = (int64_t)ref->start_row - ref->rewrap_row_offset, .row_offset = ref->rewrap_row_offset,
+                .original_column = ref->start_column,
+                .source_column = (int64_t)ref->start_column - ref->rewrap_column_offset, .dest_row = -1,
+            };
+        }
+    }
+    *positions = items;
+    *count = n;
+    return true;
+}
+
+void
+grman_restore_prompt_placements(GraphicsManager *self, TrackImagePosition *positions, size_t count,
+                                unsigned first_source, unsigned source_count, unsigned first_dest, unsigned copied, CellPixelSize cell) {
+    if (!count) return;
+    iter_images(self) {
+        Image *img = i.data->val;
+        iter_refs(img) ((ImageRef *)i.data->val)->selected = false;
+    }
+    bool removed = false;
+    for (size_t i = 0; i < count; i++) {
+        const TrackImagePosition *p = positions + i;
+        if (p->source_row < first_source || p->source_row >= (int64_t)first_source + source_count) continue;
+        ImageRef *ref = (ImageRef *)((char *)p->row - offsetof(ImageRef, start_row));
+        const int64_t line = p->source_row - first_source;
+        if (line >= copied) {
+            removed = ref->selected = true;
+            continue;
+        }
+        ref->start_row = clamp_grid_position(first_dest + line + p->row_offset);
+        ref->start_column = p->original_column;
+        ref->rewrap_column_offset = 0;
+        ref->rewrap_anchor_kind = IMAGE_ANCHOR_CELL;
+    }
+    if (removed) filter_refs(self, NULL, false, selected_ref, cell, false, true);
+}
+
+void
+grman_resize(GraphicsManager *self) {
+    grman_remove_all_cell_images(self);
+    set_layers_dirty(self);
 }
 
 void
@@ -3164,15 +3260,16 @@ grman_rescale(GraphicsManager *self, CellPixelSize cell) {
         iter_refs(img) {
             ref = i.data->val;
             if (ref->is_virtual_ref || is_cell_image(ref)) continue;
-            ref->cell_x_offset = MIN(ref->cell_x_offset, cell.width - 1);
-            ref->cell_y_offset = MIN(ref->cell_y_offset, cell.height - 1);
+            ref->cell_x_offset = MIN(ref->requested_x_offset, cell.width - 1);
+            ref->cell_y_offset = MIN(ref->requested_y_offset, cell.height - 1);
             update_dest_rect(ref, ref->num_cols, ref->num_rows, cell);
         }
     }
 }
 
 const char *
-grman_handle_command(GraphicsManager *self, const GraphicsCommand *g, const uint8_t *payload, Cursor *c, bool *is_dirty, CellPixelSize cell) {
+grman_handle_command(GraphicsManager *self, const GraphicsCommand *g, const uint8_t *payload, Cursor *c, bool *is_dirty,
+                     CellPixelSize cell, unsigned columns, unsigned lines) {
     const char *ret = NULL;
     command_response[0] = 0;
     self->context_made_current_for_this_command = false;
@@ -3213,9 +3310,9 @@ grman_handle_command(GraphicsManager *self, const GraphicsCommand *g, const uint
             if (!self->currently_loading.loading_for.image_id) free_load_data(&self->currently_loading);
             GraphicsCommand *lg = &self->currently_loading.start_command;
             if (g->quiet) lg->quiet = g->quiet;
+            if (lg->action == 'T' && image && image->root_frame_data_loaded) handle_put_command(self, lg, c, is_dirty, image, cell);
             if (is_query) ret = finish_command_response(&(const GraphicsCommand){.id = q_iid, .quiet = g->quiet}, image != NULL);
             else ret = finish_command_response(lg, image != NULL);
-            if (lg->action == 'T' && image && image->root_frame_data_loaded) handle_put_command(self, lg, c, is_dirty, image, cell);
             id_type added_image_id = image ? image->internal_id : 0;
             if (g->action == 'q') remove_images(self, add_trim_predicate, 0);
             if (self->used_storage > self->storage_limit) apply_storage_quota(self, self->storage_limit, added_image_id);
@@ -3267,7 +3364,7 @@ grman_handle_command(GraphicsManager *self, const GraphicsCommand *g, const uint
             ret = finish_command_response(&rg, true);
             break;
         }
-        case 'd': handle_delete_command(self, g, c, is_dirty, cell); break;
+        case 'd': handle_delete_command(self, g, c, is_dirty, cell, columns, lines); break;
         case 'c':
             if (!g->id && !g->image_number) {
                 REPORT_ERROR("Compose frame data command without image id or number");
@@ -3284,6 +3381,7 @@ grman_handle_command(GraphicsManager *self, const GraphicsCommand *g, const uint
             break;
         default: REPORT_ERROR("Unknown graphics command action: %c", g->action); break;
     }
+    remove_orphaned_placements(self);
     return ret;
 }
 

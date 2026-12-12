@@ -24,9 +24,12 @@ typedef struct Rewrap {
     } src, dest;
     ANSIBuf *as_ansi_buf;
     TrackCursor *cursors;
+    TrackImagePosition *image_positions;
+    TrackImagePosition *pending_image_boundaries;
+    size_t num_image_positions;
     LineBuf *sb;
 
-    index_type num_content_lines_before, src_x_limit;
+    index_type num_content_lines_before, src_x_limit, last_dest_copy_end;
     bool prev_src_line_ended_with_wrap, current_src_line_has_multline_cells, current_dest_line_has_multiline_cells;
     bool dest_line_from_linebuf, src_is_in_linebuf;
     bool consume_src_hb;
@@ -45,25 +48,28 @@ setup_line(TextCache *tc, index_type xnum, Line *l) {
 #define src_xnum (r->src.lb->xnum)
 #define dest_xnum (r->dest.lb->xnum)
 
+static index_type
+rewrap_line_width(const CPUCell *cells, index_type width) {
+    while (width) {
+        const CPUCell *last = cells + width - 1;
+        if (cell_has_text(last) || (!last->is_multicell && last->natural_width)) break;
+        width--;
+    }
+    return width;
+}
+
 static void
 exclude_empty_lines_at_bottom(Rewrap *r) {
-    index_type first, i;
-    bool is_empty = true;
-    // Find the first line that contains some content
-#define self (r->src.lb)
-    first = self->ynum;
-    do {
-        first--;
-        CPUCell *cells = linebuf_cpu_cells_for_line(self, first);
-        for (i = 0; i < self->xnum; i++) {
-            if (cells[i].ch_or_idx || cells[i].ch_is_idx) {
-                is_empty = false;
-                break;
-            }
+    LineBuf *lb = r->src.lb;
+    for (index_type y = lb->ynum; y; y--) {
+        if (rewrap_line_width(linebuf_cpu_cells_for_line(lb, y - 1), lb->xnum)) {
+            r->num_content_lines_before = y;
+            break;
         }
-    } while (is_empty && first > 0);
-    if (!is_empty) r->num_content_lines_before = first + 1;
-#undef self
+    }
+    for (const TrackCursor *t = r->cursors; !t->is_sentinel; t++) {
+        if (t->preserve_blank_line && t->y < lb->ynum) r->num_content_lines_before = MAX(r->num_content_lines_before, t->y + 1);
+    }
 }
 
 static void
@@ -79,15 +85,78 @@ init_src_line_basic(Rewrap *r, index_type y, Line *dest, bool update_state) {
     }
 }
 
+static const CPUCell *
+cells_for_image_anchor(LineBuf *lb, HistoryBuf *hb, int64_t row) {
+    if (row >= 0) return row < lb->ynum ? linebuf_cpu_cells_for_line(lb, (index_type)row) : NULL;
+    if (!hb || -row > hb->count) return NULL;
+    Line line = {.xnum = hb->xnum, .text_cache = hb->text_cache};
+    historybuf_init_line(hb, (index_type)(-row - 1), &line);
+    return line.cpu_cells;
+}
+
+static int32_t
+image_coordinate(int64_t value) {
+    return (int32_t)MIN(INT32_MAX, MAX(INT32_MIN, value));
+}
+
+static int
+compare_image_anchors(const void *a, const void *b) {
+    const TrackImagePosition *pa = a, *pb = b;
+    if (pa->source_row != pb->source_row) return pa->source_row < pb->source_row ? -1 : 1;
+    return (pa->source_column > pb->source_column) - (pa->source_column < pb->source_column);
+}
+
+enum { IMAGE_ANCHOR_KIND_MASK = 3, IMAGE_ANCHOR_ORIGIN_IN_SPAN = 4 };
+
+void
+prepare_image_positions_for_rewrap(LineBuf *lb, HistoryBuf *hb, TrackImagePosition *positions, size_t count) {
+    if (!count) return;
+    for (size_t i = 0; i < count; i++) {
+        TrackImagePosition *p = positions + i;
+        p->source_row = (int64_t)*p->row - p->row_offset;
+        p->original_column = *p->column;
+        p->source_column = (int64_t)p->original_column - *p->column_offset;
+        p->dest_column_offset = *p->column_offset;
+        p->dest_anchor_kind = *p->anchor_kind & IMAGE_ANCHOR_KIND_MASK;
+        p->dest_row = -1;
+        p->next_boundary = NULL;
+        const CPUCell *cells = cells_for_image_anchor(lb, hb, p->source_row);
+        if (!cells) continue;
+        const index_type width = rewrap_line_width(cells, lb->xnum);
+        const CPUCell *prev = cells_for_image_anchor(lb, hb, p->source_row - 1);
+        const bool continued = prev && prev[lb->xnum - 1].next_char_was_wrapped;
+        const int64_t x = p->source_column;
+        const bool in_span = p->original_column >= 0 && (int64_t)p->original_column < width;
+        if (in_span == !!(*p->anchor_kind & IMAGE_ANCHOR_ORIGIN_IN_SPAN)) {
+            if (p->dest_anchor_kind == IMAGE_ANCHOR_LINE_START && !continued && !x) continue;
+            if (p->dest_anchor_kind == IMAGE_ANCHOR_BOUNDARY && x >= 0 && x <= width) continue;
+            if (p->dest_anchor_kind == IMAGE_ANCHOR_CELL && p->dest_column_offset && x >= 0 && x < width) continue;
+        }
+        p->dest_column_offset = 0;
+        p->dest_anchor_kind = IMAGE_ANCHOR_CELL;
+        p->source_column = p->original_column;
+        if (in_span) continue;
+        if (!continued) {
+            p->source_column = 0;
+            p->dest_anchor_kind = IMAGE_ANCHOR_LINE_START;
+        } else if (width && p->original_column >= 0) {
+            p->source_column = width - 1;
+        } else {
+            p->source_column = 0;
+            p->dest_anchor_kind = IMAGE_ANCHOR_BOUNDARY;
+        }
+        p->dest_column_offset = image_coordinate((int64_t)p->original_column - p->source_column);
+    }
+    qsort(positions, count, sizeof(*positions), compare_image_anchors);
+}
+
 static bool
 init_src_line(Rewrap *r) {
     bool newline_needed = !r->prev_src_line_ended_with_wrap;
     init_src_line_basic(r, r->src.y, &r->src.line, true);
-    r->src_x_limit = src_xnum;
+    r->src_x_limit = rewrap_line_width(r->src.line.cpu_cells, src_xnum);
     r->prev_src_line_ended_with_wrap = r->src.line.cpu_cells[src_xnum - 1].next_char_was_wrapped;
     r->src.line.cpu_cells[src_xnum - 1].next_char_was_wrapped = false;
-    // Trim trailing blanks
-    while (r->src_x_limit && r->src.line.cpu_cells[r->src_x_limit - 1].ch_and_idx == BLANK_CHAR) r->src_x_limit--;
     r->src.x = 0;
     r->current_src_line_has_multline_cells = false;
     for (index_type i = 0; i < r->src_x_limit; i++)
@@ -105,6 +174,12 @@ init_src_line(Rewrap *r) {
 static LineAttrs *
 dest_row_attrs(Rewrap *r) {
     return r->dest_line_from_linebuf ? r->dest.lb->line_attrs + r->dest.y : historybuf_attrs(r->dest.hb, 0);
+}
+
+static inline void
+merge_cell_flags(LineAttrs *dest, LineAttrs src) {
+    dest->bidi_may_reorder |= src.bidi_may_reorder;
+    dest->has_image_placeholders |= src.has_image_placeholders;
 }
 
 static void
@@ -151,7 +226,18 @@ linebuf_next_dest_line(Rewrap *r, bool continued) {
 
 
 static void
+keep_copied_padding(Rewrap *r) {
+    if (r->last_dest_copy_end) {
+        // Mark a copied blank as padding, not an unwritten gap.
+        CPUCell *last = r->dest.line.cpu_cells + r->last_dest_copy_end - 1;
+        if (!cell_has_text(last) && !last->is_multicell) last->natural_width = true;
+    }
+}
+
+static void
 next_dest_line(Rewrap *r, bool continued) {
+    keep_copied_padding(r);
+    r->last_dest_copy_end = 0;
     r->dest.x = 0;
     // the new row has the attrs of the src line
     r->join_bidi_record = false;
@@ -175,7 +261,7 @@ next_dest_line(Rewrap *r, bool continued) {
         CPUCell *cpu_cells;
         linebuf_init_cells(r->sb, 0, &cpu_cells, NULL);
         memcpy(r->dest.line.cpu_cells, cpu_cells, dest_xnum * sizeof(cpu_cells[0]));
-        if (r->sb->line_attrs[0].bidi_may_reorder) dest_row_attrs(r)->bidi_may_reorder = true;
+        merge_cell_flags(dest_row_attrs(r), r->sb->line_attrs[0]);
         r->current_dest_line_has_multiline_cells = true;
     }
     linebuf_index(r->sb, 0, r->sb->ynum - 1);
@@ -194,6 +280,90 @@ update_tracked_cursors(Rewrap *r, index_type num_cells, index_type src_y, index_
             if (t->dest_x > dest_xnum) t->dest_x = dest_xnum;
             t->placed = true;
         }
+    }
+}
+
+static size_t
+first_tracked_image(const Rewrap *r, int64_t row, int64_t column) {
+    const size_t count = r->num_image_positions;
+    const TrackImagePosition *positions = r->image_positions;
+    if (!count || row < positions[0].source_row || row > positions[count - 1].source_row) return count;
+    size_t lo = 0, hi = count;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        const TrackImagePosition *p = positions + mid;
+        if (p->source_row < row || (p->source_row == row && p->source_column < column)) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static int64_t
+absolute_dest_row(const Rewrap *r) {
+    return (int64_t)r->dest.hb->num_pushed + (r->dest_line_from_linebuf ? (int64_t)r->dest.y : -1);
+}
+
+static void
+finish_image_boundaries(Rewrap *r) {
+    TrackImagePosition *p = r->pending_image_boundaries;
+    if (!p) return;
+    const int64_t row = absolute_dest_row(r);
+    for (; p; p = p->next_boundary) {
+        p->dest_row = row;
+        p->dest_column = r->dest.x;
+    }
+    r->pending_image_boundaries = NULL;
+}
+
+static void
+queue_image_boundary(Rewrap *r, TrackImagePosition *p) {
+    p->dest_anchor_kind = IMAGE_ANCHOR_BOUNDARY;
+    p->next_boundary = r->pending_image_boundaries;
+    r->pending_image_boundaries = p;
+}
+
+static void
+track_copied_images(Rewrap *r, index_type src_y, index_type dest_row_offset, index_type num_cells, bool copied) {
+    const int64_t row = (int64_t)src_y - r->src.hb_count;
+    const int64_t end = (int64_t)r->src.x + num_cells;
+    if (copied && !dest_row_offset) {
+        finish_image_boundaries(r);
+        r->last_dest_copy_end = r->dest.x + num_cells;
+    }
+    size_t i = first_tracked_image(r, row, r->src.x);
+    for (; i < r->num_image_positions; i++) {
+        TrackImagePosition *p = r->image_positions + i;
+        if (p->source_row != row || p->source_column >= end) break;
+        if (p->dest_row >= 0 || p->dest_anchor_kind == IMAGE_ANCHOR_LINE_START) continue;
+        if (copied) {
+            p->dest_row = absolute_dest_row(r) + dest_row_offset;
+            p->dest_column = (int64_t)r->dest.x + p->source_column - r->src.x;
+        } else {
+            // Defer this image until the next copied cell sets its row boundary.
+            queue_image_boundary(r, p);
+        }
+    }
+}
+
+static void
+track_hard_line_starts(Rewrap *r) {
+    const int64_t row = (int64_t)r->src.y - r->src.hb_count;
+    for (size_t i = first_tracked_image(r, row, 0); i < r->num_image_positions; i++) {
+        TrackImagePosition *p = r->image_positions + i;
+        if (p->source_row != row || p->source_column) break;
+        if (p->dest_anchor_kind != IMAGE_ANCHOR_LINE_START) continue;
+        p->dest_row = absolute_dest_row(r);
+        p->dest_column = 0;
+    }
+}
+
+static void
+track_line_end_boundaries(Rewrap *r) {
+    const int64_t row = (int64_t)r->src.y - r->src.hb_count;
+    for (size_t i = first_tracked_image(r, row, r->src_x_limit); i < r->num_image_positions; i++) {
+        TrackImagePosition *p = r->image_positions + i;
+        if (p->source_row != row) break;
+        if (p->dest_row < 0 && p->dest_anchor_kind == IMAGE_ANCHOR_BOUNDARY) queue_image_boundary(r, p);
     }
 }
 
@@ -219,6 +389,19 @@ find_space_in_dest(Rewrap *r, index_type num_cells) {
 }
 
 static void
+track_cursor_on_blank_line(Rewrap *r) {
+    if (!r->src_is_in_linebuf) return;
+    const index_type y = r->src.y - r->src.hb_count;
+    for (const TrackCursor *t = r->cursors; !t->is_sentinel; t++) {
+        if (t->preserve_blank_line && t->y == y) {
+            find_space_in_dest(r, 1);
+            update_tracked_cursors(r, 0, r->src.y, r->dest.y, 0);
+            break;
+        }
+    }
+}
+
+static void
 copy_range(Line *src, index_type src_at, Line *dest, index_type dest_at, index_type num) {
     // render data is not copied as all rewrapped lines are marked dirty
     memcpy(dest->cpu_cells + dest_at, src->cpu_cells + src_at, num * sizeof(CPUCell));
@@ -234,10 +417,11 @@ join_bidi_record(Rewrap *r) {
     if (!r->dest_line_from_linebuf) r->dest.hb->bidi_stamped = true;
 }
 
-// A row joined from several lines may reorder if any of them may
+// Merge placeholder and bidi flags when a continuation joins an existing row.
 static inline void
-carry_bidi_bit(Rewrap *r) {
-    if (r->src.line.attrs.bidi_may_reorder) dest_row_attrs(r)->bidi_may_reorder = true;
+carry_cell_flags(Rewrap *r) {
+    const LineAttrs attrs = r->src.line.attrs;
+    if (attrs.bidi_may_reorder || attrs.has_image_placeholders) merge_cell_flags(dest_row_attrs(r), attrs);
 }
 
 static void
@@ -251,8 +435,9 @@ copy_multiline_extra_lines(Rewrap *r, index_type mc_width, index_type num_rows) 
         linebuf_init_line_at(r->sb, i - 1, &r->dest.scratch_line);
         linebuf_mark_line_dirty(r->sb, i - 1);
         copy_range(&r->src.scratch_line, r->src.x, &r->dest.scratch_line, r->dest.x, mc_width);
-        r->sb->line_attrs[i - 1].bidi_may_reorder |= r->src.scratch_line.attrs.bidi_may_reorder;
+        merge_cell_flags(r->sb->line_attrs + i - 1, r->src.scratch_line.attrs);
         update_tracked_cursors(r, mc_width, r->src.y + i, r->dest.y + i, src_xnum + 10000 /* ensure cursor is moved only if in region being copied */);
+        track_copied_images(r, r->src.y + i, i, mc_width, true);
     }
 }
 
@@ -298,6 +483,7 @@ multiline_copy_src_to_dest(Rewrap *r) {
             mc_width = cols.limit - r->src.x;
             if (mc_width > dest_xnum) {
                 update_tracked_cursors(r, mc_width, r->src.y, r->dest.y, r->src_x_limit);
+                track_copied_images(r, r->src.y, 0, mc_width, false);
                 r->src.x += mc_width;
                 continue;
             }
@@ -311,8 +497,9 @@ multiline_copy_src_to_dest(Rewrap *r) {
         find_space_in_dest(r, mc_width);
         copy_range(&r->src.line, r->src.x, &r->dest.line, r->dest.x, mc_width);
         if (UNLIKELY(r->join_bidi_record)) join_bidi_record(r);
-        carry_bidi_bit(r);
+        carry_cell_flags(r);
         update_tracked_cursors(r, mc_width, r->src.y, r->dest.y, r->src_x_limit);
+        track_copied_images(r, r->src.y, 0, mc_width, true);
         if (num_rows > 1) copy_multiline_extra_lines(r, mc_width, num_rows);
         r->src.x += mc_width;
         r->dest.x += mc_width;
@@ -325,6 +512,12 @@ fast_copy_src_to_dest(Rewrap *r) {
     CPUCell *c;
     while (r->src.x < r->src_x_limit) {
         if (r->dest.x >= dest_xnum) {
+            c = &r->src.line.cpu_cells[r->src.x];
+            if (c->is_multicell && mcd_x_limit(c) - c->x > dest_xnum) {
+                // Copy a glyph wider than a destination row.
+                multiline_copy_src_to_dest(r);
+                return;
+            }
             next_dest_line(r, true);
             if (r->current_dest_line_has_multiline_cells) {
                 multiline_copy_src_to_dest(r);
@@ -339,8 +532,9 @@ fast_copy_src_to_dest(Rewrap *r) {
         }
         copy_range(&r->src.line, r->src.x, &r->dest.line, r->dest.x, num);
         if (UNLIKELY(r->join_bidi_record)) join_bidi_record(r);
-        carry_bidi_bit(r);
+        carry_cell_flags(r);
         update_tracked_cursors(r, num, r->src.y, r->dest.y, r->src_x_limit);
+        track_copied_images(r, r->src.y, 0, num, true);
         r->src.x += num;
         r->dest.x += num;
     }
@@ -369,14 +563,27 @@ rewrap(Rewrap *r) {
 
     exclude_empty_lines_at_bottom(r);
 
-    for (; r->src.y < r->num_content_lines_before + r->src.hb_count; r->src.y++) {
+    index_type source_live_rows = r->num_content_lines_before;
+    // Count erased continuation rows that still belong to the preceding line.
+    while (source_live_rows < r->src.lb->ynum) {
+        const CPUCell *prev = cells_for_image_anchor(r->src.lb, r->src.hb, (int64_t)source_live_rows - 1);
+        if (!prev || !prev[src_xnum - 1].next_char_was_wrapped) break;
+        source_live_rows++;
+    }
+    for (; r->src.y < source_live_rows + r->src.hb_count; r->src.y++) {
         if (init_src_line(r)) {
+            finish_image_boundaries(r);
             if (r->src.y) next_dest_line(r, false);
             else first_dest_line(r);
+            track_hard_line_starts(r);
         } else r->join_bidi_record = line_has_bidi_record(&r->src.line.attrs, &r->src.line);
-        if (r->current_src_line_has_multline_cells || r->current_dest_line_has_multiline_cells) multiline_copy_src_to_dest(r);
+        if (!r->src_x_limit) track_cursor_on_blank_line(r);
+        else if (r->current_src_line_has_multline_cells || r->current_dest_line_has_multiline_cells) multiline_copy_src_to_dest(r);
         else fast_copy_src_to_dest(r);
+        track_line_end_boundaries(r);
     }
+    finish_image_boundaries(r);
+    keep_copied_padding(r);
     // The lower rows of multiline chars are written to dest from sb when moving to
     // the next dest line. If the src ended without that happening, for example,
     // because the lines after a multiline char were continuations that fit on
@@ -393,8 +600,7 @@ reusable_history_lines(HistoryBuf *hb) {
     for (index_type y = 0; y + 1 < hb->count; y++) {
         historybuf_init_line(hb, hb->count - y - 1, &l);
         CPUCell *c = l.cpu_cells;
-        index_type limit = xnum;
-        while (limit && c[limit - 1].ch_and_idx == BLANK_CHAR) limit--;
+        const index_type limit = rewrap_line_width(c, xnum);
         if (prev_wrapped && (!prev_full || !limit)) return ans;
         if (limit && c[limit - 1].is_multicell && c[limit - 1].x != mcd_x_limit(c + limit - 1) - 1) return ans;
         for (index_type x = 0; x < limit; x++)
@@ -411,15 +617,45 @@ clear_trailing_blanks(HistoryBuf *hb, index_type count) {
     Line l = {.xnum = hb->xnum, .text_cache = hb->text_cache};
     for (index_type y = 0; y < count; y++) {
         historybuf_init_line(hb, hb->count - y - 1, &l);
-        index_type limit = l.xnum;
-        while (limit && l.cpu_cells[limit - 1].ch_and_idx == BLANK_CHAR) limit--;
+        const index_type limit = rewrap_line_width(l.cpu_cells, l.xnum);
         zero_at_ptr_count(l.cpu_cells + limit, l.xnum - limit);
+    }
+}
+
+static void
+apply_tracked_image_positions(const Rewrap *r, index_type old_history_count) {
+    if (!r->num_image_positions) return;
+    // num_pushed gives the absolute row number of live screen row zero,
+    // including rows that fell out of scrollback during rewrap.
+    const int64_t screen_top = (int64_t)r->dest.hb->num_pushed;
+    const int64_t content_rows = r->dest_line_from_linebuf ? (int64_t)r->dest.y + 1 : 0;
+    for (size_t i = 0; i < r->num_image_positions; i++) {
+        const TrackImagePosition *p = r->image_positions + i;
+        int64_t row, column = p->original_column;
+        if (p->dest_row >= 0) {
+            row = p->dest_row - screen_top;
+            column = p->dest_column + p->dest_column_offset;
+        } else if (p->source_row >= r->num_content_lines_before) {
+            // Keep the same gap between the content and the image below it.
+            row = content_rows + p->source_row - r->num_content_lines_before;
+        } else {
+            // Reused history keeps its row numbers, so an image above the
+            // oldest retained row keeps its distance from it.
+            row = p->source_row + old_history_count - screen_top;
+        }
+        *p->column = image_coordinate(column);
+        *p->row = image_coordinate(row + p->row_offset);
+        *p->column_offset = p->dest_column_offset;
+        *p->anchor_kind = p->dest_anchor_kind;
+        const CPUCell *cells = cells_for_image_anchor(r->dest.lb, r->dest.hb, row);
+        if (cells && column >= 0 && column < rewrap_line_width(cells, dest_xnum)) *p->anchor_kind |= IMAGE_ANCHOR_ORIGIN_IN_SPAN;
     }
 }
 
 ResizeResult
 resize_screen_buffers(
-    LineBuf *lb, HistoryBuf *hb, HistoryResizeMode hb_mode, index_type lines, index_type columns, ANSIBuf *as_ansi_buf, TrackCursor *cursors) {
+    LineBuf *lb, HistoryBuf *hb, HistoryResizeMode hb_mode, index_type lines, index_type columns, ANSIBuf *as_ansi_buf, TrackCursor *cursors,
+    TrackImagePosition *image_positions, size_t num_image_positions) {
     ResizeResult ans = {0};
     ans.lb = alloc_linebuf(lines, columns, lb->text_cache);
     if (!ans.lb) return ans;
@@ -433,6 +669,7 @@ resize_screen_buffers(
     RAII_PyObject(scratch, (PyObject *)sb);
     (void)scratch;
     HistoryBuf *src_hb = hb;
+    const index_type old_history_count = hb ? hb->count : 0;
     index_type reused = 0;
     RAII_PyObject(raii_tail, NULL);
     if (hb) {
@@ -467,6 +704,8 @@ resize_screen_buffers(
         .dest = {.lb = ans.lb, .hb = ans.hb, .y = reused},
         .as_ansi_buf = as_ansi_buf,
         .cursors = cursors,
+        .image_positions = image_positions,
+        .num_image_positions = num_image_positions,
         .sb = sb,
         .consume_src_hb = hb_mode != HISTORY_PRESERVE,
     };
@@ -477,6 +716,7 @@ resize_screen_buffers(
         t->pending_wrap = t->x >= lb->xnum;
     }
     rewrap(&r);
+    apply_tracked_image_positions(&r, old_history_count);
     ans.num_content_lines_before = r.num_content_lines_before;
     ans.num_content_lines_after = MIN(r.dest.y + 1, ans.lb->ynum);
     if (hb) historybuf_finish_rewrap(ans.hb, hb);
@@ -529,6 +769,7 @@ resize_screen_buffer_without_rewrap(LineBuf *lb, index_type lines, index_type co
     ans.lb->bidi_stamped = lb->bidi_stamped;
     Rewrap r = {
         .src = {.lb = lb},
+        .cursors = cursors,
     };
     exclude_empty_lines_at_bottom(&r);
     ans.num_content_lines_before = r.num_content_lines_before;

@@ -34,23 +34,28 @@ type cursor_track struct {
 func (self *Screen) Resize(lines, columns uint) error {
 	lines, columns = max(1, lines), max(1, columns)
 	self.pause_rendering(false)
-	is_main := self.IsMainLineBuf()
-	var main_has_blank_line, alt_has_blank_line bool
-	if is_main {
-		main_has_blank_line = self.preserve_blank_output_start_line(&self.Cursor, self.linebuf)
-		if self.alt_savepoint.valid {
-			alt_has_blank_line = self.preserve_blank_output_start_line(&self.alt_savepoint.cursor, self.alt_linebuf)
-		}
-	} else {
-		if self.main_savepoint.valid {
-			main_has_blank_line = self.preserve_blank_output_start_line(&self.main_savepoint.cursor, self.main_linebuf)
-		}
-		alt_has_blank_line = self.preserve_blank_output_start_line(&self.Cursor, self.linebuf)
+	if lines == self.lines && columns == self.columns {
+		return nil
 	}
+	image_positions := self.main_grman.collect_image_positions()
+	prepare_image_positions_for_rewrap(self.main_linebuf, self.historybuf, image_positions)
+	old_lines := self.lines
+	is_main := self.IsMainLineBuf()
 	lines_after_cursor_before_resize := self.lines - self.Cursor.Y
-	cursor := &cursor_track{tracked_cursor: tracked_cursor{x: self.Cursor.X, y: self.Cursor.Y}}
-	main_saved := &cursor_track{tracked_cursor: tracked_cursor{x: self.main_savepoint.cursor.X, y: self.main_savepoint.cursor.Y}}
-	alt_saved := &cursor_track{tracked_cursor: tracked_cursor{x: self.alt_savepoint.cursor.X, y: self.alt_savepoint.cursor.Y}}
+	cursor := &cursor_track{tracked_cursor: tracked_cursor{
+		x: self.Cursor.X, y: self.Cursor.Y,
+		preserve_blank_line: should_preserve_blank_output_start_line(&self.Cursor, self.linebuf),
+	}}
+	main_saved := &cursor_track{tracked_cursor: tracked_cursor{
+		x: self.main_savepoint.cursor.X, y: self.main_savepoint.cursor.Y,
+		preserve_blank_line: !is_main && self.main_savepoint.valid &&
+			should_preserve_blank_output_start_line(&self.main_savepoint.cursor, self.main_linebuf),
+	}}
+	alt_saved := &cursor_track{tracked_cursor: tracked_cursor{
+		x: self.alt_savepoint.cursor.X, y: self.alt_savepoint.cursor.Y,
+		preserve_blank_line: is_main && self.alt_savepoint.valid &&
+			should_preserve_blank_output_start_line(&self.alt_savepoint.cursor, self.alt_linebuf),
+	}}
 
 	var prompt_copy *LineBuf
 	var num_of_prompt_lines, num_of_prompt_lines_above_cursor uint
@@ -69,7 +74,7 @@ func (self *Screen) Resize(lines, columns uint) error {
 	if is_main {
 		main_cursors = append(main_cursors, &cursor.tracked_cursor)
 	}
-	mr, err := resize_screen_buffers(self.main_linebuf, self.historybuf, lines, columns, main_cursors)
+	mr, err := resize_screen_buffers(self.main_linebuf, self.historybuf, lines, columns, main_cursors, image_positions)
 	if err != nil {
 		return err
 	}
@@ -84,9 +89,7 @@ func (self *Screen) Resize(lines, columns uint) error {
 		num_content_lines_before, num_content_lines_after = mr.num_content_lines_before, mr.num_content_lines_after
 	}
 	self.main_grman.remove_all_cell_images()
-	self.main_grman.resize(self.columns, columns, num_content_lines_before, num_content_lines_after)
 	self.alt_grman.remove_all_cell_images()
-	self.alt_grman.resize(self.columns, columns, num_content_lines_before, num_content_lines_after)
 	for _, c := range []*cursor_track{cursor, main_saved, alt_saved} {
 		c.after_x, c.after_y = c.dest_x, c.dest_y
 		c.is_beyond_content = num_content_lines_before > 0 && self.Cursor.Y >= num_content_lines_before
@@ -116,6 +119,7 @@ func (self *Screen) Resize(lines, columns uint) error {
 	self.alt_savepoint.cursor.X, self.alt_savepoint.cursor.Y = min(alt_saved.after_x, columns-1), min(alt_saved.after_y, lines-1)
 	keep_pending_wrap(&self.main_savepoint.cursor, &main_saved.tracked_cursor, main_saved.after_y, self.main_linebuf)
 	keep_pending_wrap(&self.alt_savepoint.cursor, &alt_saved.tracked_cursor, alt_saved.after_y, self.alt_linebuf)
+	self.resizing_graphics = true
 	if cursor.is_beyond_content {
 		self.Cursor.Y = cursor.num_content_lines
 		if self.Cursor.Y >= self.lines {
@@ -145,32 +149,38 @@ func (self *Screen) Resize(lines, columns uint) error {
 		}
 	}
 	self.scrolled_by = min(self.scrolled_by, self.historybuf.Count())
-	if main_has_blank_line {
-		cursor := &self.main_savepoint.cursor
-		if is_main {
-			cursor = &self.Cursor
-		}
-		remove_blank_output_line_reservation_marker(cursor, self.main_linebuf)
-	}
-	if alt_has_blank_line {
-		cursor := &self.Cursor
-		if is_main {
-			cursor = &self.alt_savepoint.cursor
-		}
-		remove_blank_output_line_reservation_marker(cursor, self.alt_linebuf)
-	}
 	if num_of_prompt_lines > 0 {
 		// Copy the old prompt lines without any reflow this prevents
 		// flickering of prompt during resize. The flicker is caused by the
 		// prompt being first cleared by us then sometime later redrawn by the shell.
-		y := uint(0)
-		if num_of_prompt_lines_above_cursor <= self.Cursor.Y {
-			y = self.Cursor.Y - num_of_prompt_lines_above_cursor
+		first_dest := self.Cursor.Y - min(self.Cursor.Y, num_of_prompt_lines_above_cursor)
+		copied := min(num_of_prompt_lines, self.lines-first_dest)
+		for src_line := range copied {
+			line := prompt_copy.Line(src_line)
+			preserve_placeholder_tiles(line)
+			self.main_linebuf.set_line(first_dest+src_line, line)
 		}
-		for src_line := uint(0); src_line < num_of_prompt_lines && y < self.lines; src_line, y = src_line+1, y+1 {
-			self.main_linebuf.set_line(y, prompt_copy.Line(src_line))
+		first_source := int64(old_lines - num_of_prompt_lines)
+		var discarded []*image_ref
+		for _, pos := range image_positions {
+			line := pos.source_row - first_source
+			if line < 0 || line >= int64(num_of_prompt_lines) {
+				continue
+			}
+			if line >= int64(copied) {
+				discarded = append(discarded, pos.ref)
+				continue
+			}
+			pos.ref.start_row = image_coordinate(int64(first_dest) + line + int64(pos.row_offset))
+			pos.ref.start_column = pos.original_column
+			pos.ref.rewrap_column_offset = 0
+			pos.ref.rewrap_anchor_kind = image_anchor_cell
 		}
+		self.main_grman.discard_placements(discarded)
 	}
+	self.compact_placeholder_tiles()
+	self.resizing_graphics = false
+	self.main_grman.trim_history(-int64(self.historybuf.Count()), self.cell_pixel_size())
 	// done last, as the prompt lines above can replace the row the cursor is on
 	if !cursor.is_beyond_content {
 		keep_pending_wrap(&self.Cursor, &cursor.tracked_cursor, cursor.after_y, self.linebuf)

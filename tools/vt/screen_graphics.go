@@ -1,5 +1,7 @@
 package vt
 
+import "math"
+
 // The graphics protocol on the screen, matches the parts of screen.c that call the graphics manager.
 
 // The most lines of history that are scrolled in blank when an image that is taller than the screen is placed,
@@ -9,7 +11,21 @@ const max_blank_lines_scrolled_past_image = 10000
 // The size of a cell in pixels for the graphics manager. A size of zero, which is the default if the size is not
 // known, is treated as one.
 func (self *Screen) cell_pixel_size() cell_pixel_size {
-	return cell_pixel_size{width: uint32(max(1, self.CellWidth)), height: uint32(max(1, self.CellHeight))}
+	return cell_pixel_size{width: uint32(min(math.MaxUint32, max(1, self.CellWidth))), height: uint32(min(math.MaxUint32, max(1, self.CellHeight)))}
+}
+
+func (self *Screen) graphics_view() graphics_view {
+	cell := self.cell_pixel_size()
+	var origins map[*image_ref]virtual_origin
+	return graphics_view{cell: cell, columns: self.columns, lines: self.lines,
+		virtual_origin: func(ref *image_ref) (int64, int64, bool) {
+			if origins == nil {
+				origins = self.collect_virtual_origins(cell)
+			}
+			origin, found := origins[ref]
+			return origin.col, origin.row, found
+		},
+	}
 }
 
 // Change the size of a cell in pixels, the placements of images are resized to fit. Matches screen_rescale_images()
@@ -24,17 +40,21 @@ func (self *Screen) SetCellSize(width, height uint) {
 
 // Move the placements as the lines in [top, bottom] scroll. Matches INDEX_GRAPHICS in screen.c
 func (self *Screen) index_graphics(amt int32, scroll_history bool, top, bottom uint) {
-	if !self.grman.has_any_images() {
+	if !self.grman.has_any_images() || (self.resizing_graphics && !self.IsMainLineBuf()) {
 		return
 	}
-	limit := int32(0)
-	if self.IsMainLineBuf() {
-		limit = -int32(self.historybuf.Ynum())
-	}
+	cell := self.cell_pixel_size()
 	self.grman.scroll_images(&scroll_data{
-		amt: amt, scroll_history: scroll_history, limit: limit, margin_top: top, margin_bottom: bottom,
+		amt: amt, scroll_history: scroll_history, margin_top: top, margin_bottom: bottom,
 		has_margins: self.margin_top != 0 || self.margin_bottom != self.lines-1,
-	}, self.cell_pixel_size())
+	}, cell)
+	if !self.resizing_graphics {
+		oldest_row := int64(0)
+		if self.IsMainLineBuf() {
+			oldest_row = -int64(self.historybuf.Count())
+		}
+		self.grman.trim_history(oldest_row, cell)
+	}
 }
 
 // Scroll the screen up by count lines after an image taller than the available space has been placed. Unlike
@@ -68,7 +88,7 @@ func (self *Screen) scroll_past_image(count uint) {
 // Handle a graphics command, writing the reply, if any, to Output. Matches screen_handle_graphics_command()
 func (self *Screen) HandleGraphicsCommand(cmd *GraphicsCommand, payload []byte) {
 	x, y := self.Cursor.X, self.Cursor.Y
-	response, is_dirty := self.grman.handle_command(cmd, payload, &self.Cursor, self.cell_pixel_size())
+	response, is_dirty := self.grman.handle_command(cmd, payload, &self.Cursor, self.graphics_view())
 	if is_dirty {
 		self.IsDirty = true
 	}

@@ -182,7 +182,8 @@
       {"graphics": "a=T,f=24,i=2,s=10,v=20", "payload": {"repeat": "x", "times": 600}},
       {"state": {"grman.image_count": 1}},
       {"ops": [["index"], ["index"], ["index"], ["index"], ["index"]]},
-      {"ops": [["reset"]], "state": {"grman.image_count": 1}, "comment": "An image in the scrollback is kept"}
+      {"ops": [["reset"]], "state": {"grman.image_count": 1}, "layer_count": 0, "comment": "The image data is kept when reset discards its scrollback placement"},
+      {"graphics": "a=p,i=2,P=2", "response_code": "ENOPARENT"}
     ]},
     {"name": "graphics_animation_frame_delete_dependents", "steps": [
       {"graphics": "a=t,i=1,s=4,v=3,f=24", "payload": "abcdefghijklabcdefghijklabcdefghijkl", "response_code": "OK"},

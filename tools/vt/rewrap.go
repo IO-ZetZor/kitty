@@ -4,6 +4,8 @@ package vt
 
 import (
 	"fmt"
+	"math"
+	"sort"
 )
 
 var _ = fmt.Print
@@ -18,10 +20,29 @@ const max_multicell_scale = 1<<3 - 1
 
 // A cursor whose position is followed through a rewrap
 type tracked_cursor struct {
-	x, y           uint
-	dest_x, dest_y uint
-	pending_wrap   bool
-	placed         bool
+	x, y                uint
+	dest_x, dest_y      uint
+	pending_wrap        bool
+	placed              bool
+	preserve_blank_line bool
+}
+
+type image_anchor_kind uint8
+
+const (
+	image_anchor_cell image_anchor_kind = iota
+	image_anchor_line_start
+	image_anchor_boundary
+	image_anchor_kind_mask      image_anchor_kind = 3
+	image_anchor_origin_in_span image_anchor_kind = 4
+)
+
+type tracked_image_position struct {
+	ref                                              *image_ref
+	source_row, source_column, dest_column, dest_row int64
+	row_offset, original_column, dest_column_offset  int32
+	dest_anchor_kind                                 image_anchor_kind
+	next_boundary                                    *tracked_image_position
 }
 
 type rewrap_state struct {
@@ -37,10 +58,12 @@ type rewrap_state struct {
 	src_line     Line
 	dest_line    Line
 	// Holds the rows below the first of multiline chars until they are written
-	sb      *LineBuf
-	cursors []*tracked_cursor
+	sb                       *LineBuf
+	cursors                  []*tracked_cursor
+	image_positions          []tracked_image_position
+	pending_image_boundaries *tracked_image_position
 
-	num_content_lines_before, src_x_limit                                      uint
+	num_content_lines_before, src_x_limit, last_dest_copy_end                  uint
 	prev_src_line_ended_with_wrap                                              bool
 	current_src_line_has_multline_cells, current_dest_line_has_multiline_cells bool
 	dest_line_from_linebuf, src_is_in_linebuf                                  bool
@@ -50,21 +73,17 @@ func (r *rewrap_state) src_xnum() uint  { return r.src_lb.xnum }
 func (r *rewrap_state) dest_xnum() uint { return r.dest_lb.xnum }
 
 func (r *rewrap_state) exclude_empty_lines_at_bottom() {
-	// Find the first line that contains some content
 	lb := r.src_lb
-	first := lb.ynum
-	is_empty := true
-	for is_empty && first > 0 {
-		first--
-		for _, c := range lb.cells_for_line(first) {
-			if c.Ch != 0 {
-				is_empty = false
-				break
-			}
+	for y := lb.ynum; y > 0; y-- {
+		if rewrap_line_width(lb.cells_for_line(y-1)) > 0 {
+			r.num_content_lines_before = y
+			break
 		}
 	}
-	if !is_empty {
-		r.num_content_lines_before = first + 1
+	for _, t := range r.cursors {
+		if t.preserve_blank_line && t.y < lb.ynum {
+			r.num_content_lines_before = max(r.num_content_lines_before, t.y+1)
+		}
 	}
 }
 
@@ -82,18 +101,95 @@ func (r *rewrap_state) init_src_line_basic(y uint, update_state bool) Line {
 	return r.src_hb.Line(r.src_hb_count - y - 1)
 }
 
+func rewrap_line_width(cells []Cell) uint {
+	width := len(cells)
+	for width > 0 {
+		c := &cells[width-1]
+		if c.Ch != 0 || (c.W2.Is_multicell() == 0 && c.W2.Natural_width() != 0) {
+			break
+		}
+		width--
+	}
+	return uint(width)
+}
+
+func cells_for_image_anchor(lb *LineBuf, hb *HistoryBuf, row int64) []Cell {
+	switch {
+	case row >= 0 && row < int64(lb.ynum):
+		return lb.cells_for_line(uint(row))
+	case row < 0 && hb != nil && -row <= int64(hb.Count()):
+		return hb.Line(uint(-row - 1)).Cells
+	}
+	return nil
+}
+
+func image_coordinate(value int64) int32 {
+	return int32(max(math.MinInt32, min(math.MaxInt32, value)))
+}
+
+func prepare_image_positions_for_rewrap(lb *LineBuf, hb *HistoryBuf, positions []tracked_image_position) {
+	for i := range positions {
+		p := &positions[i]
+		p.source_row = int64(p.ref.start_row) - int64(p.row_offset)
+		p.original_column = p.ref.start_column
+		p.source_column = int64(p.original_column) - int64(p.ref.rewrap_column_offset)
+		p.dest_column_offset = p.ref.rewrap_column_offset
+		p.dest_anchor_kind = p.ref.rewrap_anchor_kind & image_anchor_kind_mask
+		p.dest_row = -1
+		p.next_boundary = nil
+		cells := cells_for_image_anchor(lb, hb, p.source_row)
+		if cells == nil {
+			continue
+		}
+		width := int64(rewrap_line_width(cells))
+		prev := cells_for_image_anchor(lb, hb, p.source_row-1)
+		continued := prev != nil && prev[len(prev)-1].W1.Next_char_was_wrapped() != 0
+		in_span := p.original_column >= 0 && int64(p.original_column) < width
+		x := p.source_column
+		if in_span == (p.ref.rewrap_anchor_kind&image_anchor_origin_in_span != 0) {
+			if p.dest_anchor_kind == image_anchor_line_start && !continued && x == 0 {
+				continue
+			}
+			if p.dest_anchor_kind == image_anchor_boundary && x >= 0 && x <= width {
+				continue
+			}
+			if p.dest_anchor_kind == image_anchor_cell && p.dest_column_offset != 0 && x >= 0 && x < width {
+				continue
+			}
+		}
+		p.dest_column_offset = 0
+		p.dest_anchor_kind = image_anchor_cell
+		p.source_column = int64(p.original_column)
+		if in_span {
+			continue
+		}
+		switch {
+		case !continued:
+			p.source_column = 0
+			p.dest_anchor_kind = image_anchor_line_start
+		case width > 0 && p.original_column >= 0:
+			p.source_column = width - 1
+		default:
+			p.source_column = 0
+			p.dest_anchor_kind = image_anchor_boundary
+		}
+		p.dest_column_offset = image_coordinate(int64(p.original_column) - p.source_column)
+	}
+	sort.Slice(positions, func(i, j int) bool {
+		a, b := &positions[i], &positions[j]
+		return a.source_row < b.source_row || (a.source_row == b.source_row && a.source_column < b.source_column)
+	})
+}
+
 // Returns true if a new dest line is needed for the src line
 func (r *rewrap_state) init_src_line() bool {
 	newline_needed := !r.prev_src_line_ended_with_wrap
 	r.src_line = r.init_src_line_basic(r.src_y, true)
+	preserve_placeholder_tiles(r.src_line)
 	cells := r.src_line.Cells
-	r.src_x_limit = r.src_xnum()
+	r.src_x_limit = rewrap_line_width(cells)
 	r.prev_src_line_ended_with_wrap = cells[r.src_xnum()-1].W1.Next_char_was_wrapped() != 0
 	cells[r.src_xnum()-1].W1.Set_next_char_was_wrapped(0)
-	// Trim trailing blanks
-	for r.src_x_limit > 0 && cells[r.src_x_limit-1].Ch == 0 {
-		r.src_x_limit--
-	}
 	r.src_x = 0
 	r.current_src_line_has_multline_cells = false
 	for _, c := range cells[:r.src_x_limit] {
@@ -159,7 +255,19 @@ func (r *rewrap_state) linebuf_next_dest_line(continued bool) uint {
 	return r.dest_y
 }
 
+func (r *rewrap_state) keep_copied_padding() {
+	if r.last_dest_copy_end > 0 {
+		// Mark a copied blank as padding, not an unwritten gap.
+		last := &r.dest_line.Cells[r.last_dest_copy_end-1]
+		if last.Ch == 0 && last.W2.Is_multicell() == 0 {
+			last.W2.Set_natural_width(1)
+		}
+	}
+}
+
 func (r *rewrap_state) next_dest_line(continued bool) {
+	r.keep_copied_padding()
+	r.last_dest_copy_end = 0
 	r.dest_x = 0
 	r.current_dest_line_has_multiline_cells = false
 	switch {
@@ -206,6 +314,127 @@ func (r *rewrap_state) update_tracked_cursors(num_cells, src_y, dest_y, x_limit 
 	}
 }
 
+func (r *rewrap_state) first_tracked_image(row, column int64) int {
+	count := len(r.image_positions)
+	if count == 0 || row < r.image_positions[0].source_row || row > r.image_positions[count-1].source_row {
+		return count
+	}
+	return sort.Search(len(r.image_positions), func(i int) bool {
+		p := &r.image_positions[i]
+		return p.source_row > row || (p.source_row == row && p.source_column >= column)
+	})
+}
+
+func (r *rewrap_state) absolute_dest_row() int64 {
+	y := int64(r.dest_hb.NumPushed())
+	if r.dest_line_from_linebuf {
+		return y + int64(r.dest_y)
+	}
+	return y - 1
+}
+
+func (r *rewrap_state) finish_image_boundaries() {
+	p := r.pending_image_boundaries
+	if p == nil {
+		return
+	}
+	row := r.absolute_dest_row()
+	for ; p != nil; p = p.next_boundary {
+		p.dest_row = row
+		p.dest_column = int64(r.dest_x)
+	}
+	r.pending_image_boundaries = nil
+}
+
+func (r *rewrap_state) queue_image_boundary(p *tracked_image_position) {
+	p.dest_anchor_kind = image_anchor_boundary
+	p.next_boundary = r.pending_image_boundaries
+	r.pending_image_boundaries = p
+}
+
+func (r *rewrap_state) track_copied_images(src_y, dest_row_offset, num_cells uint, copied bool) {
+	row := int64(src_y) - int64(r.src_hb_count)
+	start, end := int64(r.src_x), int64(r.src_x)+int64(num_cells)
+	if copied && dest_row_offset == 0 {
+		r.finish_image_boundaries()
+		r.last_dest_copy_end = r.dest_x + num_cells
+	}
+	for i := r.first_tracked_image(row, start); i < len(r.image_positions); i++ {
+		p := &r.image_positions[i]
+		if p.source_row != row || p.source_column >= end {
+			break
+		}
+		if p.dest_row >= 0 || p.dest_anchor_kind == image_anchor_line_start {
+			continue
+		}
+		if copied {
+			p.dest_row = r.absolute_dest_row() + int64(dest_row_offset)
+			p.dest_column = int64(r.dest_x) + p.source_column - start
+		} else {
+			// Defer this image until the next copied cell sets its row boundary.
+			r.queue_image_boundary(p)
+		}
+	}
+}
+
+func (r *rewrap_state) track_hard_line_starts() {
+	row := int64(r.src_y) - int64(r.src_hb_count)
+	for i := r.first_tracked_image(row, 0); i < len(r.image_positions); i++ {
+		p := &r.image_positions[i]
+		if p.source_row != row || p.source_column != 0 {
+			break
+		}
+		if p.dest_anchor_kind != image_anchor_line_start {
+			continue
+		}
+		p.dest_column, p.dest_row = 0, r.absolute_dest_row()
+	}
+}
+
+func (r *rewrap_state) track_line_end_boundaries() {
+	row := int64(r.src_y) - int64(r.src_hb_count)
+	for i := r.first_tracked_image(row, int64(r.src_x_limit)); i < len(r.image_positions); i++ {
+		p := &r.image_positions[i]
+		if p.source_row != row {
+			break
+		}
+		if p.dest_row < 0 && p.dest_anchor_kind == image_anchor_boundary {
+			r.queue_image_boundary(p)
+		}
+	}
+}
+
+func (r *rewrap_state) apply_tracked_image_positions() {
+	if len(r.image_positions) == 0 {
+		return
+	}
+	screen_top := int64(r.dest_hb.NumPushed())
+	var content_rows int64
+	if r.dest_line_from_linebuf {
+		content_rows = int64(r.dest_y) + 1
+	}
+	for _, p := range r.image_positions {
+		column := int64(p.original_column)
+		var row int64
+		switch {
+		case p.dest_row >= 0:
+			row = p.dest_row - screen_top
+			column = p.dest_column + int64(p.dest_column_offset)
+		case p.source_row >= int64(r.num_content_lines_before):
+			row = content_rows + p.source_row - int64(r.num_content_lines_before)
+		default:
+			row = p.source_row + int64(r.src_hb_count) - screen_top
+		}
+		p.ref.start_column = image_coordinate(column)
+		p.ref.start_row = image_coordinate(row + int64(p.row_offset))
+		p.ref.rewrap_column_offset = p.dest_column_offset
+		p.ref.rewrap_anchor_kind = p.dest_anchor_kind
+		if cells := cells_for_image_anchor(r.dest_lb, r.dest_hb, row); cells != nil && column >= 0 && column < int64(rewrap_line_width(cells)) {
+			p.ref.rewrap_anchor_kind |= image_anchor_origin_in_span
+		}
+	}
+}
+
 func (r *rewrap_state) find_space_in_dest_line(num_cells uint) bool {
 	cells := r.dest_line.Cells
 	for r.dest_x+num_cells <= r.dest_xnum() {
@@ -230,6 +459,20 @@ func (r *rewrap_state) find_space_in_dest(num_cells uint) {
 	}
 }
 
+func (r *rewrap_state) track_cursor_on_blank_line() {
+	if !r.src_is_in_linebuf {
+		return
+	}
+	y := r.src_y - r.src_hb_count
+	for _, t := range r.cursors {
+		if t.preserve_blank_line && t.y == y {
+			r.find_space_in_dest(1)
+			r.update_tracked_cursors(0, r.src_y, r.dest_y, 0)
+			break
+		}
+	}
+}
+
 func (r *rewrap_state) copy_multiline_extra_lines(mc_width, num_rows uint) {
 	// Copy the rows below the first of the multicell char at the src and dest
 	// positions, num_rows in all, which src_rows_continuing_char() has checked
@@ -237,10 +480,12 @@ func (r *rewrap_state) copy_multiline_extra_lines(mc_width, num_rows uint) {
 	num_src_lines := r.src_hb_count + r.src_lb.ynum
 	for i := uint(1); i < num_rows && i <= r.sb.ynum && r.src_y+i < num_src_lines; i++ {
 		src := r.init_src_line_basic(r.src_y+i, false)
+		preserve_placeholder_tiles(src)
 		r.sb.MarkLineDirty(i - 1)
 		copy(r.sb.cells_for_line(i - 1)[r.dest_x:r.dest_x+mc_width], src.Cells[r.src_x:r.src_x+mc_width])
 		// ensure the cursor is moved only if in the region being copied
 		r.update_tracked_cursors(mc_width, r.src_y+i, r.dest_y+i, r.src_xnum()+10000)
+		r.track_copied_images(r.src_y+i, i, mc_width, true)
 	}
 }
 
@@ -292,6 +537,7 @@ func (r *rewrap_state) multiline_copy_src_to_dest() {
 			mc_width = limit - r.src_x
 			if mc_width > r.dest_xnum() {
 				r.update_tracked_cursors(mc_width, r.src_y, r.dest_y, r.src_x_limit)
+				r.track_copied_images(r.src_y, 0, mc_width, false)
 				r.src_x += mc_width
 				continue
 			}
@@ -307,6 +553,7 @@ func (r *rewrap_state) multiline_copy_src_to_dest() {
 		r.find_space_in_dest(mc_width)
 		copy(r.dest_line.Cells[r.dest_x:r.dest_x+mc_width], r.src_line.Cells[r.src_x:r.src_x+mc_width])
 		r.update_tracked_cursors(mc_width, r.src_y, r.dest_y, r.src_x_limit)
+		r.track_copied_images(r.src_y, 0, mc_width, true)
 		if num_rows > 1 {
 			r.copy_multiline_extra_lines(mc_width, num_rows)
 		}
@@ -318,6 +565,12 @@ func (r *rewrap_state) multiline_copy_src_to_dest() {
 func (r *rewrap_state) fast_copy_src_to_dest() {
 	for r.src_x < r.src_x_limit {
 		if r.dest_x >= r.dest_xnum() {
+			c := &r.src_line.Cells[r.src_x]
+			if c.W2.Is_multicell() != 0 && c.multicell_x_limit()-uint(c.W2.X()) > r.dest_xnum() {
+				// Copy a glyph wider than a destination row.
+				r.multiline_copy_src_to_dest()
+				return
+			}
 			r.next_dest_line(true)
 			if r.current_dest_line_has_multiline_cells {
 				r.multiline_copy_src_to_dest()
@@ -334,6 +587,7 @@ func (r *rewrap_state) fast_copy_src_to_dest() {
 		}
 		copy(r.dest_line.Cells[r.dest_x:r.dest_x+num], r.src_line.Cells[r.src_x:r.src_x+num])
 		r.update_tracked_cursors(num, r.src_y, r.dest_y, r.src_x_limit)
+		r.track_copied_images(r.src_y, 0, num, true)
 		r.src_x += num
 		r.dest_x += num
 	}
@@ -358,20 +612,36 @@ func (r *rewrap_state) rewrap() {
 		return
 	}
 	r.exclude_empty_lines_at_bottom()
-	for ; r.src_y < r.num_content_lines_before+r.src_hb_count; r.src_y++ {
+	source_live_rows := r.num_content_lines_before
+	// Count erased continuation rows that still belong to the preceding line.
+	for source_live_rows < r.src_lb.ynum {
+		prev := cells_for_image_anchor(r.src_lb, r.src_hb, int64(source_live_rows)-1)
+		if prev == nil || prev[len(prev)-1].W1.Next_char_was_wrapped() == 0 {
+			break
+		}
+		source_live_rows++
+	}
+	for ; r.src_y < source_live_rows+r.src_hb_count; r.src_y++ {
 		if r.init_src_line() {
+			r.finish_image_boundaries()
 			if r.src_y > 0 {
 				r.next_dest_line(false)
 			} else {
 				r.first_dest_line()
 			}
+			r.track_hard_line_starts()
 		}
-		if r.current_src_line_has_multline_cells || r.current_dest_line_has_multiline_cells {
+		if r.src_x_limit == 0 {
+			r.track_cursor_on_blank_line()
+		} else if r.current_src_line_has_multline_cells || r.current_dest_line_has_multiline_cells {
 			r.multiline_copy_src_to_dest()
 		} else {
 			r.fast_copy_src_to_dest()
 		}
+		r.track_line_end_boundaries()
 	}
+	r.finish_image_boundaries()
+	r.keep_copied_padding()
 	// The lower rows of multiline chars are written to dest from sb when moving to
 	// the next dest line. If the src ended without that happening, for example,
 	// because the lines after a multiline char were continuations that fit on
@@ -387,9 +657,9 @@ type resize_result struct {
 	num_content_lines_before, num_content_lines_after uint
 }
 
-// Resize the screen buffers, rewrapping lines, to the specified size. The
-// history buffer is consumed. The positions of cursors are tracked.
-func resize_screen_buffers(lb *LineBuf, hb *HistoryBuf, lines, columns uint, cursors []*tracked_cursor) (ans resize_result, err error) {
+// Rewrap the screen and history for a new size and map cursor and image
+// positions. Consumes the old history buffer.
+func resize_screen_buffers(lb *LineBuf, hb *HistoryBuf, lines, columns uint, cursors []*tracked_cursor, image_positions []tracked_image_position) (ans resize_result, err error) {
 	ans.lb = NewLineBuf(columns, lines, lb.text_cache)
 	sb := NewLineBuf(columns, 2*max_multicell_scale, lb.text_cache)
 	if hb != nil {
@@ -399,12 +669,13 @@ func resize_screen_buffers(lb *LineBuf, hb *HistoryBuf, lines, columns uint, cur
 		// Needed whenever the pager history is on, which it can be turned on after the resize
 		ans.hb.Hyperlinks = hb.Hyperlinks
 	}
-	r := rewrap_state{src_lb: lb, src_hb: hb, dest_lb: ans.lb, dest_hb: ans.hb, sb: sb, cursors: cursors}
+	r := rewrap_state{src_lb: lb, src_hb: hb, dest_lb: ans.lb, dest_hb: ans.hb, sb: sb, cursors: cursors, image_positions: image_positions}
 	for _, t := range cursors {
 		t.dest_x, t.dest_y, t.placed = t.x, t.y, false
 		t.pending_wrap = t.x >= lb.xnum
 	}
 	r.rewrap()
+	r.apply_tracked_image_positions()
 	if hb != nil && hb.pagerhist != nil {
 		ans.hb.pagerhist = hb.pagerhist
 		hb.pagerhist = nil
@@ -436,7 +707,7 @@ func resize_screen_buffers(lb *LineBuf, hb *HistoryBuf, lines, columns uint, cur
 func resize_screen_buffer_without_rewrap(lb *LineBuf, lines, columns uint, cursors []*tracked_cursor) resize_result {
 	var ans resize_result
 	ans.lb = NewLineBuf(columns, lines, lb.text_cache)
-	r := rewrap_state{src_lb: lb}
+	r := rewrap_state{src_lb: lb, cursors: cursors}
 	r.exclude_empty_lines_at_bottom()
 	ans.num_content_lines_before = r.num_content_lines_before
 	ans.num_content_lines_after = min(lines, r.num_content_lines_before)

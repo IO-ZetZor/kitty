@@ -86,20 +86,28 @@ typedef struct {
 
 
 #ifdef GRAPHICS_INTERNAL_APIS
+typedef struct { double left, top, right, bottom; } PlacementBounds;
+
 typedef struct {
     float src_width, src_height, src_x, src_y;
-    uint32_t cell_x_offset, cell_y_offset, num_cols, num_rows, effective_num_rows, effective_num_cols;
+    uint32_t cell_x_offset, cell_y_offset, requested_x_offset, requested_y_offset;
+    uint32_t num_cols, num_rows, effective_num_rows, effective_num_cols;
     int32_t z_index;
     int32_t start_row, start_column;
+    // Offset from the reflow anchor to the placement origin.
+    int32_t rewrap_column_offset, rewrap_row_offset;
+    uint8_t rewrap_anchor_kind;
     uint32_t client_id;
     ImageRect src_rect;
+    PlacementBounds retained;
+    bool selected;
     // Indicates whether this reference represents a cell ref that should be
     // removed when the corresponding cells are modified.
     // The internal id of the virtual ref this cell image was created from. Is a cell ref if this is non-zero.
     id_type virtual_ref_id;
     // Virtual refs are not displayed but they can be used as prototypes for
     // refs placed using unicode placeholders.
-    bool is_virtual_ref;
+    bool is_virtual_ref, virtual_origin_valid;
     // The id of the smooth scroll region of the screen this image is moving
     // with, zero if none. Images moving with a region can be partially or
     // entirely outside its rectangle, in its overflow buffers.
@@ -189,7 +197,7 @@ typedef struct {
         size_t count, capacity;
         ImageRenderData *item;
     } render_data;
-    bool layers_dirty;
+    bool layers_dirty, ancestry_dirty, has_relative_placements, has_virtual_placements;
     // The number of images below MIN_ZINDEX / 2, then the number of refs between MIN_ZINDEX / 2 and -1 inclusive, then the number of refs above 0 inclusive.
     size_t num_of_below_refs, num_of_negative_refs, num_of_positive_refs;
     // The number of visible refs to indexed color images
@@ -270,7 +278,9 @@ typedef struct GraphicsRenderData {
 
 GraphicsManager *grman_alloc(bool for_paused_rendering);
 void grman_clear(GraphicsManager *, bool, CellPixelSize fg);
-const char *grman_handle_command(GraphicsManager *self, const GraphicsCommand *g, const uint8_t *payload, Cursor *c, bool *is_dirty, CellPixelSize fg);
+const char *grman_handle_command(
+    GraphicsManager *self, const GraphicsCommand *g, const uint8_t *payload, Cursor *c, bool *is_dirty, CellPixelSize cell,
+    unsigned columns, unsigned lines);
 void grman_put_cell_image(
     GraphicsManager *self,
     uint32_t row,
@@ -283,6 +293,9 @@ void grman_put_cell_image(
     uint32_t h,
     uint32_t smooth_scroll_region,
     CellPixelSize cell);
+bool grman_reset_virtual_origins(GraphicsManager *);
+void grman_note_placeholder(GraphicsManager *, int32_t row, int32_t column, uint32_t img_id, uint32_t placement_id,
+                            uint32_t img_col, uint32_t img_row, uint32_t region, CellPixelSize);
 bool grman_update_layers(
     GraphicsManager *self,
     unsigned int scrolled_by,
@@ -301,7 +314,13 @@ void grman_smooth_scroll_images(GraphicsManager *self, const SmoothScrollImageDa
 void grman_smooth_scroll_release_images(
     GraphicsManager *self, uint32_t region_id, int32_t left, int32_t top, int32_t right, int32_t bottom, bool horizontal, bool clip_before, CellPixelSize cell);
 bool grman_has_any_images(GraphicsManager *self);
-void grman_resize(GraphicsManager *, index_type, index_type, index_type, index_type, index_type, index_type);
+struct TrackImagePosition;
+bool grman_collect_image_positions(GraphicsManager *, struct TrackImagePosition **, size_t *);
+void grman_resize(GraphicsManager *);
+void grman_trim_history(GraphicsManager *, int64_t oldest_row, CellPixelSize);
+void grman_restore_prompt_placements(
+    GraphicsManager *, struct TrackImagePosition *, size_t, unsigned first_source, unsigned source_count,
+    unsigned first_dest, unsigned copied, CellPixelSize);
 void grman_rescale(GraphicsManager *self, CellPixelSize fg);
 // The rows of a vertically scrolling smooth scroll region. The cell images
 // moving with it that are outside these rows are in its overflow buffers.
